@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: pil
+      POSTGRES_USER: pil
+      POSTGRES_PASSWORD: pil
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pil -d pil"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - pil_postgres_data:/var/lib/postgresql/data
+
+volumes:
+  pil_postgres_data:

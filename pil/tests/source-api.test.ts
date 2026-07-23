@@ -1,0 +1,213 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { FastifyInstance } from "fastify";
+import { buildApp } from "../src/app.js";
+import { UpstreamError } from "../src/domain/errors.js";
+import type {
+  FeedSource,
+  FetchFeedInput,
+  FetchFeedResult,
+} from "../src/services/feed-source.js";
+import { InMemoryPilRepository } from "./support/in-memory-repository.js";
+
+class StubFeedSource implements FeedSource {
+  contentVersion = 1;
+  shouldFail = false;
+
+  async assertSafeUrl(): Promise<void> {}
+
+  async fetchFeed(_input: FetchFeedInput): Promise<FetchFeedResult> {
+    if (this.shouldFail) throw new UpstreamError("Feed unavailable");
+    const fetchedAt = new Date("2026-07-23T00:00:00Z");
+    return {
+      etag: `"version-${this.contentVersion}"`,
+      lastModified: "Thu, 23 Jul 2026 00:00:00 GMT",
+      notModified: false,
+      items: [
+        {
+          externalId: "item-1",
+          sourceUrl: "https://example.com/items/1",
+          title: "Agent platform update",
+          contentText: `Version ${this.contentVersion}`,
+          author: "Example Team",
+          publishedAt: new Date("2026-07-22T12:00:00Z"),
+          fetchedAt,
+          contentHash: `${this.contentVersion}`.padStart(64, "a"),
+          metadata: { categories: ["agents"] },
+        },
+        {
+          externalId: "item-2",
+          sourceUrl: "https://example.com/items/2",
+          title: "Developer tools",
+          contentText: "New developer tools",
+          author: null,
+          publishedAt: new Date("2026-07-22T11:00:00Z"),
+          fetchedAt,
+          contentHash: "b".repeat(64),
+          metadata: {},
+        },
+      ],
+    };
+  }
+}
+
+describe("Source API", () => {
+  let app: FastifyInstance;
+  let feedSource: StubFeedSource;
+
+  beforeEach(() => {
+    feedSource = new StubFeedSource();
+    app = buildApp({
+      repository: new InMemoryPilRepository(),
+      feedSource,
+      logger: false,
+    });
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+
+  async function createUser(): Promise<string> {
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/users",
+      payload: {},
+    });
+    return response.json().data.id as string;
+  }
+
+  async function createConnection(userId: string): Promise<string> {
+    const response = await app.inject({
+      method: "POST",
+      url: `/v1/users/${userId}/source-connections`,
+      payload: {
+        connectorType: "rss",
+        displayName: "Example feed",
+        feedUrl: "https://example.com/feed.xml",
+      },
+    });
+    expect(response.statusCode).toBe(201);
+    return response.json().data.id as string;
+  }
+
+  it("syncs, deduplicates, and updates feed items", async () => {
+    const userId = await createUser();
+    const connectionId = await createConnection(userId);
+
+    const firstSync = await app.inject({
+      method: "POST",
+      url: `/v1/users/${userId}/source-connections/${connectionId}/sync`,
+    });
+    expect(firstSync.statusCode).toBe(200);
+    expect(firstSync.json().data).toMatchObject({
+      received: 2,
+      created: 2,
+      updated: 0,
+      unchanged: 0,
+    });
+
+    const secondSync = await app.inject({
+      method: "POST",
+      url: `/v1/users/${userId}/source-connections/${connectionId}/sync`,
+    });
+    expect(secondSync.json().data).toMatchObject({
+      received: 2,
+      created: 0,
+      updated: 0,
+      unchanged: 2,
+    });
+
+    feedSource.contentVersion = 2;
+    const thirdSync = await app.inject({
+      method: "POST",
+      url: `/v1/users/${userId}/source-connections/${connectionId}/sync`,
+    });
+    expect(thirdSync.json().data).toMatchObject({
+      received: 2,
+      created: 0,
+      updated: 1,
+      unchanged: 1,
+    });
+
+    const itemsResponse = await app.inject({
+      method: "GET",
+      url: `/v1/users/${userId}/source-items?connectionId=${connectionId}`,
+    });
+    expect(itemsResponse.json().data).toHaveLength(2);
+    expect(itemsResponse.json().data[0].contentText).toBe("Version 2");
+
+    const auditResponse = await app.inject({
+      method: "GET",
+      url: `/v1/users/${userId}/audit-events`,
+    });
+    const syncEvents = (
+      auditResponse.json().data as Array<{
+        resourceType: string;
+        detail: { operation?: string };
+      }>
+    ).filter(
+      (event) =>
+        event.resourceType === "source_connection" &&
+        event.detail.operation === "sync",
+    );
+    expect(syncEvents).toHaveLength(3);
+  });
+
+  it("prevents duplicate connections and cross-user access", async () => {
+    const firstUserId = await createUser();
+    const secondUserId = await createUser();
+    const connectionId = await createConnection(firstUserId);
+
+    const duplicate = await app.inject({
+      method: "POST",
+      url: `/v1/users/${firstUserId}/source-connections`,
+      payload: {
+        connectorType: "rss",
+        displayName: "Duplicate",
+        feedUrl: "https://example.com/feed.xml",
+      },
+    });
+    expect(duplicate.statusCode).toBe(409);
+
+    const crossUserSync = await app.inject({
+      method: "POST",
+      url: `/v1/users/${secondUserId}/source-connections/${connectionId}/sync`,
+    });
+    expect(crossUserSync.statusCode).toBe(404);
+  });
+
+  it("keeps framework request errors as client errors", async () => {
+    const userId = await createUser();
+    const connectionId = await createConnection(userId);
+    const response = await app.inject({
+      method: "POST",
+      url: `/v1/users/${userId}/source-connections/${connectionId}/sync`,
+      headers: { "content-type": "application/json" },
+      payload: "",
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error).toBe("REQUEST_ERROR");
+  });
+
+  it("records an upstream synchronization failure", async () => {
+    const userId = await createUser();
+    const connectionId = await createConnection(userId);
+    feedSource.shouldFail = true;
+
+    const syncResponse = await app.inject({
+      method: "POST",
+      url: `/v1/users/${userId}/source-connections/${connectionId}/sync`,
+    });
+    expect(syncResponse.statusCode).toBe(502);
+    expect(syncResponse.json().error).toBe("UPSTREAM_ERROR");
+
+    const connectionsResponse = await app.inject({
+      method: "GET",
+      url: `/v1/users/${userId}/source-connections`,
+    });
+    expect(connectionsResponse.json().data[0]).toMatchObject({
+      status: "error",
+      lastError: "Feed unavailable",
+    });
+  });
+});

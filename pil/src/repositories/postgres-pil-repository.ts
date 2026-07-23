@@ -9,11 +9,18 @@ import type {
   Actor,
   ApprovalStatus,
   AuditEvent,
+  CompleteSourceSyncInput,
   ContextItem,
   ContextItemFilters,
   ContextStatus,
   CreateContextItemInput,
+  CreateSourceConnectionInput,
   CreateUserInput,
+  SourceConnection,
+  SourceItem,
+  SourceItemFilters,
+  SourceItemUpsertResult,
+  UpsertSourceItemInput,
   UpdateContextItemInput,
   User,
 } from "../domain/types.js";
@@ -57,6 +64,39 @@ interface AuditEventRow {
   resource_id: string;
   detail_json: Record<string, unknown>;
   created_at: Date;
+}
+
+interface SourceConnectionRow {
+  id: string;
+  user_id: string;
+  connector_type: SourceConnection["connectorType"];
+  display_name: string;
+  feed_url: string;
+  status: SourceConnection["status"];
+  etag: string | null;
+  last_modified: string | null;
+  last_synced_at: Date | null;
+  last_error: string | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface SourceItemRow {
+  id: string;
+  user_id: string;
+  connection_id: string;
+  external_id: string;
+  source_type: SourceItem["sourceType"];
+  source_url: string;
+  title: string;
+  content_text: string;
+  author: string | null;
+  published_at: Date | null;
+  fetched_at: Date;
+  content_hash: string;
+  metadata_json: Record<string, unknown>;
+  created_at: Date;
+  updated_at: Date;
 }
 
 function mapUser(row: UserRow): User {
@@ -105,8 +145,56 @@ function mapAuditEvent(row: AuditEventRow): AuditEvent {
   };
 }
 
+function mapSourceConnection(row: SourceConnectionRow): SourceConnection {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    connectorType: row.connector_type,
+    displayName: row.display_name,
+    feedUrl: row.feed_url,
+    status: row.status,
+    etag: row.etag,
+    lastModified: row.last_modified,
+    lastSyncedAt: row.last_synced_at,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapSourceItem(row: SourceItemRow): SourceItem {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    connectionId: row.connection_id,
+    externalId: row.external_id,
+    sourceType: row.source_type,
+    sourceUrl: row.source_url,
+    title: row.title,
+    contentText: row.content_text,
+    author: row.author,
+    publishedAt: row.published_at,
+    fetchedAt: row.fetched_at,
+    contentHash: row.content_hash,
+    metadata: row.metadata_json,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function statusForApproval(approvalStatus: ApprovalStatus): ContextStatus {
   return approvalStatus === "approved" ? "active" : "pending";
+}
+
+function isPostgresError(
+  error: unknown,
+  code: string,
+): error is Error & { code: string } {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    (error as { code?: unknown }).code === code
+  );
 }
 
 async function insertAudit(
@@ -416,6 +504,320 @@ export class PostgresPilRepository implements PilRepository {
     } finally {
       client.release();
     }
+  }
+
+  async createSourceConnection(
+    userId: string,
+    input: CreateSourceConnectionInput,
+    actor: Actor,
+  ): Promise<SourceConnection> {
+    const client = await this.pool.connect();
+    const id = randomUUID();
+    try {
+      await client.query("BEGIN");
+      const result = await client.query<SourceConnectionRow>(
+        `
+          INSERT INTO source_connections (
+            id, user_id, connector_type, display_name, feed_url
+          )
+          VALUES ($1, $2, $3, $4, $5)
+          RETURNING *
+        `,
+        [
+          id,
+          userId,
+          input.connectorType,
+          input.displayName,
+          input.feedUrl,
+        ],
+      );
+      await insertAudit(client, {
+        userId,
+        actor,
+        action: "create",
+        resourceType: "source_connection",
+        resourceId: id,
+        detail: {
+          connectorType: input.connectorType,
+          displayName: input.displayName,
+          feedUrl: input.feedUrl,
+        },
+      });
+      await client.query("COMMIT");
+      return mapSourceConnection(result.rows[0] as SourceConnectionRow);
+    } catch (error) {
+      await client.query("ROLLBACK");
+      if (isPostgresError(error, "23505")) {
+        throw new ConflictError("Source connection already exists");
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getSourceConnection(
+    userId: string,
+    connectionId: string,
+  ): Promise<SourceConnection | null> {
+    const result = await this.pool.query<SourceConnectionRow>(
+      `
+        SELECT *
+        FROM source_connections
+        WHERE id = $1 AND user_id = $2
+      `,
+      [connectionId, userId],
+    );
+    return result.rows[0] ? mapSourceConnection(result.rows[0]) : null;
+  }
+
+  async listSourceConnections(userId: string): Promise<SourceConnection[]> {
+    const result = await this.pool.query<SourceConnectionRow>(
+      `
+        SELECT *
+        FROM source_connections
+        WHERE user_id = $1
+        ORDER BY created_at DESC
+      `,
+      [userId],
+    );
+    return result.rows.map(mapSourceConnection);
+  }
+
+  async completeSourceSync(
+    userId: string,
+    connectionId: string,
+    input: CompleteSourceSyncInput,
+    actor: Actor,
+  ): Promise<SourceConnection> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await client.query<SourceConnectionRow>(
+        `
+          UPDATE source_connections
+          SET
+            status = 'active',
+            etag = $3,
+            last_modified = $4,
+            last_synced_at = $5,
+            last_error = NULL,
+            updated_at = CURRENT_TIMESTAMP
+          WHERE id = $1 AND user_id = $2 AND status <> 'revoked'
+          RETURNING *
+        `,
+        [
+          connectionId,
+          userId,
+          input.etag,
+          input.lastModified,
+          input.syncedAt,
+        ],
+      );
+      const row = result.rows[0];
+      if (!row) throw new NotFoundError("Active source connection not found");
+      await insertAudit(client, {
+        userId,
+        actor,
+        action: "update",
+        resourceType: "source_connection",
+        resourceId: connectionId,
+        detail: {
+          operation: "sync",
+          received: input.received,
+          created: input.created,
+          updated: input.updated,
+          unchanged: input.unchanged,
+          notModified: input.notModified,
+        },
+      });
+      await client.query("COMMIT");
+      return mapSourceConnection(row);
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async failSourceSync(
+    userId: string,
+    connectionId: string,
+    message: string,
+  ): Promise<void> {
+    await this.pool.query(
+      `
+        UPDATE source_connections
+        SET
+          status = 'error',
+          last_error = $3,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $1 AND user_id = $2 AND status <> 'revoked'
+      `,
+      [connectionId, userId, message.slice(0, 2_000)],
+    );
+  }
+
+  async revokeSourceConnection(
+    userId: string,
+    connectionId: string,
+    actor: Actor,
+  ): Promise<SourceConnection> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await client.query<SourceConnectionRow>(
+        `
+          UPDATE source_connections
+          SET status = 'revoked', updated_at = CURRENT_TIMESTAMP
+          WHERE id = $1 AND user_id = $2 AND status <> 'revoked'
+          RETURNING *
+        `,
+        [connectionId, userId],
+      );
+      const row = result.rows[0];
+      if (!row) throw new NotFoundError("Active source connection not found");
+      await insertAudit(client, {
+        userId,
+        actor,
+        action: "revoke",
+        resourceType: "source_connection",
+        resourceId: connectionId,
+        detail: {},
+      });
+      await client.query("COMMIT");
+      return mapSourceConnection(row);
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async upsertSourceItem(
+    userId: string,
+    connectionId: string,
+    input: UpsertSourceItemInput,
+  ): Promise<SourceItemUpsertResult> {
+    const existing = await this.pool.query<SourceItemRow>(
+      `
+        SELECT *
+        FROM source_items
+        WHERE user_id = $1 AND connection_id = $2 AND external_id = $3
+      `,
+      [userId, connectionId, input.externalId],
+    );
+    const current = existing.rows[0];
+    if (current?.content_hash === input.contentHash) {
+      return { item: mapSourceItem(current), status: "unchanged" };
+    }
+
+    if (current) {
+      const updated = await this.pool.query<SourceItemRow>(
+        `
+          UPDATE source_items
+          SET
+            source_url = $4,
+            title = $5,
+            content_text = $6,
+            author = $7,
+            published_at = $8,
+            fetched_at = $9,
+            content_hash = $10,
+            metadata_json = $11,
+            updated_at = CURRENT_TIMESTAMP
+          WHERE user_id = $1 AND connection_id = $2 AND external_id = $3
+          RETURNING *
+        `,
+        [
+          userId,
+          connectionId,
+          input.externalId,
+          input.sourceUrl,
+          input.title,
+          input.contentText,
+          input.author,
+          input.publishedAt,
+          input.fetchedAt,
+          input.contentHash,
+          JSON.stringify(input.metadata),
+        ],
+      );
+      return {
+        item: mapSourceItem(updated.rows[0] as SourceItemRow),
+        status: "updated",
+      };
+    }
+
+    const inserted = await this.pool.query<SourceItemRow>(
+      `
+        INSERT INTO source_items (
+          id, user_id, connection_id, external_id, source_url, title,
+          content_text, author, published_at, fetched_at, content_hash,
+          metadata_json
+        )
+        VALUES (
+          $1, $2, $3, $4, $5, $6,
+          $7, $8, $9, $10, $11, $12
+        )
+        ON CONFLICT (connection_id, external_id) DO UPDATE
+        SET
+          source_url = EXCLUDED.source_url,
+          title = EXCLUDED.title,
+          content_text = EXCLUDED.content_text,
+          author = EXCLUDED.author,
+          published_at = EXCLUDED.published_at,
+          fetched_at = EXCLUDED.fetched_at,
+          content_hash = EXCLUDED.content_hash,
+          metadata_json = EXCLUDED.metadata_json,
+          updated_at = CURRENT_TIMESTAMP
+        RETURNING *
+      `,
+      [
+        randomUUID(),
+        userId,
+        connectionId,
+        input.externalId,
+        input.sourceUrl,
+        input.title,
+        input.contentText,
+        input.author,
+        input.publishedAt,
+        input.fetchedAt,
+        input.contentHash,
+        JSON.stringify(input.metadata),
+      ],
+    );
+    return {
+      item: mapSourceItem(inserted.rows[0] as SourceItemRow),
+      status: "created",
+    };
+  }
+
+  async listSourceItems(
+    userId: string,
+    filters: SourceItemFilters,
+  ): Promise<SourceItem[]> {
+    const values: unknown[] = [userId];
+    const clauses = ["user_id = $1"];
+    if (filters.connectionId) {
+      values.push(filters.connectionId);
+      clauses.push(`connection_id = $${values.length}`);
+    }
+    values.push(filters.limit);
+    const result = await this.pool.query<SourceItemRow>(
+      `
+        SELECT *
+        FROM source_items
+        WHERE ${clauses.join(" AND ")}
+        ORDER BY published_at DESC NULLS LAST, fetched_at DESC
+        LIMIT $${values.length}
+      `,
+      values,
+    );
+    return result.rows.map(mapSourceItem);
   }
 
   async listAuditEvents(

@@ -8,11 +8,18 @@ import type {
   Actor,
   ApprovalStatus,
   AuditEvent,
+  CompleteSourceSyncInput,
   ContextItem,
   ContextItemFilters,
   ContextStatus,
   CreateContextItemInput,
+  CreateSourceConnectionInput,
   CreateUserInput,
+  SourceConnection,
+  SourceItem,
+  SourceItemFilters,
+  SourceItemUpsertResult,
+  UpsertSourceItemInput,
   UpdateContextItemInput,
   User,
 } from "../../src/domain/types.js";
@@ -29,6 +36,8 @@ function statusForApproval(approvalStatus: ApprovalStatus): ContextStatus {
 export class InMemoryPilRepository implements PilRepository {
   private readonly users = new Map<string, User>();
   private readonly contextItems = new Map<string, ContextItem>();
+  private readonly sourceConnections = new Map<string, SourceConnection>();
+  private readonly sourceItems = new Map<string, SourceItem>();
   private readonly auditEvents: AuditEvent[] = [];
 
   private addAudit(
@@ -198,6 +207,217 @@ export class InMemoryPilRepository implements PilRepository {
     item.updatedAt = new Date();
     this.addAudit(userId, actor, "revoke", "context_item", item.id, {});
     return clone(item);
+  }
+
+  async createSourceConnection(
+    userId: string,
+    input: CreateSourceConnectionInput,
+    actor: Actor,
+  ): Promise<SourceConnection> {
+    if (!this.users.has(userId)) throw new NotFoundError("User not found");
+    if (
+      [...this.sourceConnections.values()].some(
+        (connection) =>
+          connection.userId === userId &&
+          connection.feedUrl === input.feedUrl,
+      )
+    ) {
+      throw new ConflictError("Source connection already exists");
+    }
+    const now = new Date();
+    const connection: SourceConnection = {
+      id: randomUUID(),
+      userId,
+      connectorType: input.connectorType,
+      displayName: input.displayName,
+      feedUrl: input.feedUrl,
+      status: "active",
+      etag: null,
+      lastModified: null,
+      lastSyncedAt: null,
+      lastError: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.sourceConnections.set(connection.id, connection);
+    this.addAudit(
+      userId,
+      actor,
+      "create",
+      "source_connection",
+      connection.id,
+      {
+        connectorType: connection.connectorType,
+        displayName: connection.displayName,
+        feedUrl: connection.feedUrl,
+      },
+    );
+    return clone(connection);
+  }
+
+  async getSourceConnection(
+    userId: string,
+    connectionId: string,
+  ): Promise<SourceConnection | null> {
+    const connection = this.sourceConnections.get(connectionId);
+    return connection?.userId === userId ? clone(connection) : null;
+  }
+
+  async listSourceConnections(userId: string): Promise<SourceConnection[]> {
+    return [...this.sourceConnections.values()]
+      .filter((connection) => connection.userId === userId)
+      .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime())
+      .map(clone);
+  }
+
+  async completeSourceSync(
+    userId: string,
+    connectionId: string,
+    input: CompleteSourceSyncInput,
+    actor: Actor,
+  ): Promise<SourceConnection> {
+    const connection = this.sourceConnections.get(connectionId);
+    if (
+      !connection ||
+      connection.userId !== userId ||
+      connection.status === "revoked"
+    ) {
+      throw new NotFoundError("Active source connection not found");
+    }
+    connection.status = "active";
+    connection.etag = input.etag;
+    connection.lastModified = input.lastModified;
+    connection.lastSyncedAt = input.syncedAt;
+    connection.lastError = null;
+    connection.updatedAt = new Date();
+    this.addAudit(
+      userId,
+      actor,
+      "update",
+      "source_connection",
+      connection.id,
+      {
+        operation: "sync",
+        received: input.received,
+        created: input.created,
+        updated: input.updated,
+        unchanged: input.unchanged,
+        notModified: input.notModified,
+      },
+    );
+    return clone(connection);
+  }
+
+  async failSourceSync(
+    userId: string,
+    connectionId: string,
+    message: string,
+  ): Promise<void> {
+    const connection = this.sourceConnections.get(connectionId);
+    if (
+      connection &&
+      connection.userId === userId &&
+      connection.status !== "revoked"
+    ) {
+      connection.status = "error";
+      connection.lastError = message.slice(0, 2_000);
+      connection.updatedAt = new Date();
+    }
+  }
+
+  async revokeSourceConnection(
+    userId: string,
+    connectionId: string,
+    actor: Actor,
+  ): Promise<SourceConnection> {
+    const connection = this.sourceConnections.get(connectionId);
+    if (
+      !connection ||
+      connection.userId !== userId ||
+      connection.status === "revoked"
+    ) {
+      throw new NotFoundError("Active source connection not found");
+    }
+    connection.status = "revoked";
+    connection.updatedAt = new Date();
+    this.addAudit(
+      userId,
+      actor,
+      "revoke",
+      "source_connection",
+      connection.id,
+      {},
+    );
+    return clone(connection);
+  }
+
+  async upsertSourceItem(
+    userId: string,
+    connectionId: string,
+    input: UpsertSourceItemInput,
+  ): Promise<SourceItemUpsertResult> {
+    const existing = [...this.sourceItems.values()].find(
+      (item) =>
+        item.userId === userId &&
+        item.connectionId === connectionId &&
+        item.externalId === input.externalId,
+    );
+    if (existing?.contentHash === input.contentHash) {
+      return { item: clone(existing), status: "unchanged" };
+    }
+    if (existing) {
+      existing.sourceUrl = input.sourceUrl;
+      existing.title = input.title;
+      existing.contentText = input.contentText;
+      existing.author = input.author;
+      existing.publishedAt = input.publishedAt;
+      existing.fetchedAt = input.fetchedAt;
+      existing.contentHash = input.contentHash;
+      existing.metadata = clone(input.metadata);
+      existing.updatedAt = new Date();
+      return { item: clone(existing), status: "updated" };
+    }
+
+    const now = new Date();
+    const item: SourceItem = {
+      id: randomUUID(),
+      userId,
+      connectionId,
+      externalId: input.externalId,
+      sourceType: "feed_item",
+      sourceUrl: input.sourceUrl,
+      title: input.title,
+      contentText: input.contentText,
+      author: input.author,
+      publishedAt: input.publishedAt,
+      fetchedAt: input.fetchedAt,
+      contentHash: input.contentHash,
+      metadata: clone(input.metadata),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.sourceItems.set(item.id, item);
+    return { item: clone(item), status: "created" };
+  }
+
+  async listSourceItems(
+    userId: string,
+    filters: SourceItemFilters,
+  ): Promise<SourceItem[]> {
+    return [...this.sourceItems.values()]
+      .filter((item) => item.userId === userId)
+      .filter(
+        (item) =>
+          !filters.connectionId ||
+          item.connectionId === filters.connectionId,
+      )
+      .sort(
+        (left, right) =>
+          (right.publishedAt?.getTime() ?? right.fetchedAt.getTime()) -
+          (left.publishedAt?.getTime() ?? left.fetchedAt.getTime()),
+      )
+      .slice(0, filters.limit)
+      .map(clone);
   }
 
   async listAuditEvents(

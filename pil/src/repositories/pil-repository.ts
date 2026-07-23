@@ -1,10 +1,17 @@
 import type {
   Actor,
   AuditEvent,
+  CompleteSourceSyncInput,
   ContextItem,
   ContextItemFilters,
   CreateContextItemInput,
+  CreateSourceConnectionInput,
   CreateUserInput,
+  SourceConnection,
+  SourceItem,
+  SourceItemFilters,
+  SourceItemUpsertResult,
+  UpsertSourceItemInput,
   UpdateContextItemInput,
   User,
 } from "../domain/types.js";
@@ -36,6 +43,49 @@ export interface PilRepository {
     contextItemId: string,
     actor: Actor,
   ): Promise<ContextItem>;
+
+  createSourceConnection(
+    userId: string,
+    input: CreateSourceConnectionInput,
+    actor: Actor,
+  ): Promise<SourceConnection>;
+
+  getSourceConnection(
+    userId: string,
+    connectionId: string,
+  ): Promise<SourceConnection | null>;
+
+  listSourceConnections(userId: string): Promise<SourceConnection[]>;
+
+  completeSourceSync(
+    userId: string,
+    connectionId: string,
+    input: CompleteSourceSyncInput,
+    actor: Actor,
+  ): Promise<SourceConnection>;
+
+  failSourceSync(
+    userId: string,
+    connectionId: string,
+    message: string,
+  ): Promise<void>;
+
+  revokeSourceConnection(
+    userId: string,
+    connectionId: string,
+    actor: Actor,
+  ): Promise<SourceConnection>;
+
+  upsertSourceItem(
+    userId: string,
+    connectionId: string,
+    input: UpsertSourceItemInput,
+  ): Promise<SourceItemUpsertResult>;
+
+  listSourceItems(
+    userId: string,
+    filters: SourceItemFilters,
+  ): Promise<SourceItem[]>;
 
   listAuditEvents(userId: string, limit: number): Promise<AuditEvent[]>;
 }

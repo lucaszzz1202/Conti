@@ -1,17 +1,24 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
 
-const migrationPath = fileURLToPath(
-  new URL("../migrations/001_initial.sql", import.meta.url),
+const migrationsDirectory = fileURLToPath(
+  new URL("../migrations", import.meta.url),
 );
 
 describe("PostgreSQL migration", () => {
-  it("creates the Sprint 1 schema and enforces context rules", async () => {
+  it("creates the current schema and enforces ownership and deduplication", async () => {
     const database = new PGlite();
-    const migration = await readFile(migrationPath, "utf8");
-    await database.exec(migration);
+    const migrationFiles = (await readdir(migrationsDirectory))
+      .filter((name) => name.endsWith(".sql"))
+      .sort();
+    for (const migrationFile of migrationFiles) {
+      await database.exec(
+        await readFile(join(migrationsDirectory, migrationFile), "utf8"),
+      );
+    }
 
     const tables = await database.query<{ table_name: string }>(`
       SELECT table_name
@@ -22,6 +29,8 @@ describe("PostgreSQL migration", () => {
     expect(tables.rows.map((row) => row.table_name)).toEqual([
       "audit_events",
       "context_items",
+      "source_connections",
+      "source_items",
       "users",
     ]);
 
@@ -73,6 +82,62 @@ describe("PostgreSQL migration", () => {
             1,
             'approved',
             'active'
+          )
+        `,
+        [userId],
+      ),
+    ).rejects.toThrow();
+
+    await database.query(
+      `
+        INSERT INTO source_connections (
+          id, user_id, connector_type, display_name, feed_url
+        )
+        VALUES (
+          '44444444-4444-4444-8444-444444444444',
+          $1,
+          'rss',
+          'Example feed',
+          'https://example.com/feed.xml'
+        )
+      `,
+      [userId],
+    );
+    await database.query(
+      `
+        INSERT INTO source_items (
+          id, user_id, connection_id, external_id, source_url,
+          title, content_text, content_hash
+        )
+        VALUES (
+          '55555555-5555-4555-8555-555555555555',
+          $1,
+          '44444444-4444-4444-8444-444444444444',
+          'item-1',
+          'https://example.com/item-1',
+          'Example item',
+          'Example content',
+          repeat('a', 64)
+        )
+      `,
+      [userId],
+    );
+    await expect(
+      database.query(
+        `
+          INSERT INTO source_items (
+            id, user_id, connection_id, external_id, source_url,
+            title, content_text, content_hash
+          )
+          VALUES (
+            '66666666-6666-4666-8666-666666666666',
+            $1,
+            '44444444-4444-4444-8444-444444444444',
+            'item-1',
+            'https://example.com/duplicate',
+            'Duplicate',
+            'Duplicate',
+            repeat('b', 64)
           )
         `,
         [userId],

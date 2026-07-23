@@ -107,3 +107,79 @@ export interface Actor {
   type: AuditEvent["actorType"];
   id: string;
 }
+
+export type SourceConnectionStatus = "active" | "error" | "revoked";
+
+export interface SourceConnection {
+  id: string;
+  userId: string;
+  connectorType: "rss";
+  displayName: string;
+  feedUrl: string;
+  status: SourceConnectionStatus;
+  etag: string | null;
+  lastModified: string | null;
+  lastSyncedAt: Date | null;
+  lastError: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface CreateSourceConnectionInput {
+  connectorType: "rss";
+  displayName: string;
+  feedUrl: string;
+}
+
+export interface SourceItem {
+  id: string;
+  userId: string;
+  connectionId: string;
+  externalId: string;
+  sourceType: "feed_item";
+  sourceUrl: string;
+  title: string;
+  contentText: string;
+  author: string | null;
+  publishedAt: Date | null;
+  fetchedAt: Date;
+  contentHash: string;
+  metadata: Record<string, unknown>;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface UpsertSourceItemInput {
+  externalId: string;
+  sourceUrl: string;
+  title: string;
+  contentText: string;
+  author: string | null;
+  publishedAt: Date | null;
+  fetchedAt: Date;
+  contentHash: string;
+  metadata: Record<string, unknown>;
+}
+
+export type SourceItemUpsertStatus = "created" | "updated" | "unchanged";
+
+export interface SourceItemUpsertResult {
+  item: SourceItem;
+  status: SourceItemUpsertStatus;
+}
+
+export interface SourceItemFilters {
+  connectionId?: string;
+  limit: number;
+}
+
+export interface CompleteSourceSyncInput {
+  syncedAt: Date;
+  etag: string | null;
+  lastModified: string | null;
+  received: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  notModified: boolean;
+}

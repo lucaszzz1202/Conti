@@ -6,7 +6,7 @@ Conti 是 Personal Intelligence Layer（PIL）的工程仓库。项目目标是�
 
 ## 当前状态
 
-Sprint 1 已完成 User Context 核心：
+Sprint 1 已完成 User Context 核心，Sprint 2 已开始真实信息源接入：
 
 - 用户创建与查询
 - Context 新增、筛选、更新和撤销
@@ -14,6 +14,7 @@ Sprint 1 已完成 User Context 核心：
 - 写操作审计
 - PostgreSQL 数据迁移与约束
 - 自动化测试与开发机真实数据库验证
+- RSS 2.0 / Atom Feed 连接、同步、标准化与去重
 
 后端代码和启动说明位于 [`pil/`](./pil/)。
 
@@ -24,10 +25,10 @@ Sprint 1 已完成 User Context 核心：
 
 ## 下一阶段
 
-Sprint 2 将完成第一条真实信息源链路：
+Sprint 2 当前链路：
 
 ```text
-Source Connection
+RSS / Atom Source Connection
 → Source Item 标准化与去重
 → User Context 检索
 → 可解释的 Relevance Evaluation

@@ -9,3 +9,11 @@ export class ConflictError extends Error {
 export class ValidationError extends Error {
   override readonly name = "ValidationError";
 }
+
+export class UpstreamError extends Error {
+  override readonly name = "UpstreamError";
+}
+
+export class ServiceUnavailableError extends Error {
+  override readonly name = "ServiceUnavailableError";
+}

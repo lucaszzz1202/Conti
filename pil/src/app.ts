@@ -6,6 +6,8 @@ import { z } from "zod";
 import {
   ConflictError,
   NotFoundError,
+  ServiceUnavailableError,
+  UpstreamError,
   ValidationError,
 } from "./domain/errors.js";
 import {
@@ -16,6 +18,7 @@ import {
   type Actor,
 } from "./domain/types.js";
 import type { PilRepository } from "./repositories/pil-repository.js";
+import type { FeedSource } from "./services/feed-source.js";
 
 const uuidSchema = z.string().uuid();
 const dateSchema = z.iso.datetime({ offset: true });
@@ -73,6 +76,21 @@ const contextParamsSchema = z.object({
   userId: uuidSchema,
   contextItemId: uuidSchema,
 });
+const sourceConnectionParamsSchema = z.object({
+  userId: uuidSchema,
+  connectionId: uuidSchema,
+});
+
+const createSourceConnectionSchema = z.object({
+  connectorType: z.literal("rss").default("rss"),
+  displayName: z.string().min(1).max(160),
+  feedUrl: z
+    .url()
+    .max(2_000)
+    .refine((value) => ["http:", "https:"].includes(new URL(value).protocol), {
+      message: "feedUrl must use http or https",
+    }),
+});
 
 function getActor(request: FastifyRequest): Actor {
   const actorId = request.headers["x-actor-id"];
@@ -99,6 +117,7 @@ async function assertUserExists(
 
 export interface BuildAppOptions {
   repository: PilRepository;
+  feedSource?: FeedSource;
   logger?: boolean;
 }
 
@@ -128,6 +147,33 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       return reply
         .code(409)
         .send({ error: "CONFLICT", message: error.message });
+    }
+    if (error instanceof UpstreamError) {
+      return reply
+        .code(502)
+        .send({ error: "UPSTREAM_ERROR", message: error.message });
+    }
+    if (error instanceof ServiceUnavailableError) {
+      return reply
+        .code(503)
+        .send({ error: "SERVICE_UNAVAILABLE", message: error.message });
+    }
+    const frameworkStatusCode =
+      typeof error === "object" &&
+      error !== null &&
+      "statusCode" in error &&
+      typeof error.statusCode === "number"
+        ? error.statusCode
+        : null;
+    if (
+      frameworkStatusCode !== null &&
+      frameworkStatusCode >= 400 &&
+      frameworkStatusCode < 500
+    ) {
+      return reply.code(frameworkStatusCode).send({
+        error: "REQUEST_ERROR",
+        message: error instanceof Error ? error.message : "Invalid request",
+      });
     }
 
     app.log.error(error);
@@ -257,6 +303,134 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       return { data: item };
     },
   );
+
+  app.post(
+    "/v1/users/:userId/source-connections",
+    async (request, reply) => {
+      const { userId } = userParamsSchema.parse(request.params);
+      await assertUserExists(repository, userId);
+      const input = createSourceConnectionSchema.parse(request.body);
+      if (!options.feedSource) {
+        throw new ServiceUnavailableError("Feed connector is not configured");
+      }
+      const feedUrl = new URL(input.feedUrl).toString();
+      await options.feedSource.assertSafeUrl(feedUrl);
+      const connection = await repository.createSourceConnection(
+        userId,
+        { ...input, feedUrl },
+        getActor(request),
+      );
+      return reply.code(201).send({ data: connection });
+    },
+  );
+
+  app.get("/v1/users/:userId/source-connections", async (request) => {
+    const { userId } = userParamsSchema.parse(request.params);
+    await assertUserExists(repository, userId);
+    return { data: await repository.listSourceConnections(userId) };
+  });
+
+  app.post(
+    "/v1/users/:userId/source-connections/:connectionId/sync",
+    async (request) => {
+      const { userId, connectionId } = sourceConnectionParamsSchema.parse(
+        request.params,
+      );
+      await assertUserExists(repository, userId);
+      if (!options.feedSource) {
+        throw new ServiceUnavailableError("Feed connector is not configured");
+      }
+      const connection = await repository.getSourceConnection(
+        userId,
+        connectionId,
+      );
+      if (!connection) throw new NotFoundError("Source connection not found");
+      if (connection.status === "revoked") {
+        throw new ConflictError("Revoked source connection cannot be synced");
+      }
+
+      try {
+        const fetched = await options.feedSource.fetchFeed({
+          feedUrl: connection.feedUrl,
+          etag: connection.etag,
+          lastModified: connection.lastModified,
+        });
+        const counts = { created: 0, updated: 0, unchanged: 0 };
+        for (const item of fetched.items) {
+          const result = await repository.upsertSourceItem(
+            userId,
+            connectionId,
+            item,
+          );
+          counts[result.status] += 1;
+        }
+        const syncedAt = new Date();
+        const updatedConnection = await repository.completeSourceSync(
+          userId,
+          connectionId,
+          {
+            syncedAt,
+            etag: fetched.etag,
+            lastModified: fetched.lastModified,
+            received: fetched.items.length,
+            ...counts,
+            notModified: fetched.notModified,
+          },
+          getActor(request),
+        );
+        return {
+          data: {
+            connection: updatedConnection,
+            received: fetched.items.length,
+            ...counts,
+            notModified: fetched.notModified,
+          },
+        };
+      } catch (error) {
+        await repository.failSourceSync(
+          userId,
+          connectionId,
+          error instanceof Error ? error.message : "Unknown feed sync error",
+        );
+        throw error;
+      }
+    },
+  );
+
+  app.delete(
+    "/v1/users/:userId/source-connections/:connectionId",
+    async (request) => {
+      const { userId, connectionId } = sourceConnectionParamsSchema.parse(
+        request.params,
+      );
+      await assertUserExists(repository, userId);
+      return {
+        data: await repository.revokeSourceConnection(
+          userId,
+          connectionId,
+          getActor(request),
+        ),
+      };
+    },
+  );
+
+  app.get("/v1/users/:userId/source-items", async (request) => {
+    const { userId } = userParamsSchema.parse(request.params);
+    await assertUserExists(repository, userId);
+    const query = z
+      .object({
+        connectionId: uuidSchema.optional(),
+        limit: z.coerce.number().int().min(1).max(200).default(50),
+      })
+      .parse(request.query);
+    const items = await repository.listSourceItems(userId, {
+      ...(query.connectionId === undefined
+        ? {}
+        : { connectionId: query.connectionId }),
+      limit: query.limit,
+    });
+    return { data: items };
+  });
 
   app.get("/v1/users/:userId/audit-events", async (request) => {
     const { userId } = userParamsSchema.parse(request.params);

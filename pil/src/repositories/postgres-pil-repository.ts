@@ -16,10 +16,13 @@ import type {
   CreateContextItemInput,
   CreateSourceConnectionInput,
   CreateUserInput,
+  RelevanceEvaluation,
+  RelevanceEvaluationFilters,
   SourceConnection,
   SourceItem,
   SourceItemFilters,
   SourceItemUpsertResult,
+  UpsertRelevanceEvaluationInput,
   UpsertSourceItemInput,
   UpdateContextItemInput,
   User,
@@ -95,6 +98,24 @@ interface SourceItemRow {
   fetched_at: Date;
   content_hash: string;
   metadata_json: Record<string, unknown>;
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface RelevanceEvaluationRow {
+  id: string;
+  user_id: string;
+  source_item_id: string;
+  score: string | number;
+  importance_score: string | number;
+  user_relevance_score: string | number;
+  time_sensitivity_score: string | number;
+  action_value_score: string | number;
+  novelty_score: string | number;
+  related_context_ids: string[];
+  reasons_json: string[];
+  matched_terms_json: Record<string, string[]>;
+  scoring_version: string;
   created_at: Date;
   updated_at: Date;
 }
@@ -177,6 +198,28 @@ function mapSourceItem(row: SourceItemRow): SourceItem {
     fetchedAt: row.fetched_at,
     contentHash: row.content_hash,
     metadata: row.metadata_json,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapRelevanceEvaluation(
+  row: RelevanceEvaluationRow,
+): RelevanceEvaluation {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    sourceItemId: row.source_item_id,
+    score: Number(row.score),
+    importanceScore: Number(row.importance_score),
+    userRelevanceScore: Number(row.user_relevance_score),
+    timeSensitivityScore: Number(row.time_sensitivity_score),
+    actionValueScore: Number(row.action_value_score),
+    noveltyScore: Number(row.novelty_score),
+    relatedContextIds: row.related_context_ids,
+    reasons: row.reasons_json,
+    matchedTerms: row.matched_terms_json,
+    scoringVersion: row.scoring_version,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -818,6 +861,140 @@ export class PostgresPilRepository implements PilRepository {
       values,
     );
     return result.rows.map(mapSourceItem);
+  }
+
+  async getSourceItem(
+    userId: string,
+    sourceItemId: string,
+  ): Promise<SourceItem | null> {
+    const result = await this.pool.query<SourceItemRow>(
+      `
+        SELECT *
+        FROM source_items
+        WHERE id = $1 AND user_id = $2
+      `,
+      [sourceItemId, userId],
+    );
+    return result.rows[0] ? mapSourceItem(result.rows[0]) : null;
+  }
+
+  async upsertRelevanceEvaluation(
+    userId: string,
+    input: UpsertRelevanceEvaluationInput,
+    actor: Actor,
+  ): Promise<RelevanceEvaluation> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const existing = await client.query<{ id: string }>(
+        `
+          SELECT id
+          FROM relevance_evaluations
+          WHERE user_id = $1
+            AND source_item_id = $2
+            AND scoring_version = $3
+        `,
+        [userId, input.sourceItemId, input.scoringVersion],
+      );
+      const id = existing.rows[0]?.id ?? randomUUID();
+      const result = await client.query<RelevanceEvaluationRow>(
+        `
+          INSERT INTO relevance_evaluations (
+            id, user_id, source_item_id, score, importance_score,
+            user_relevance_score, time_sensitivity_score,
+            action_value_score, novelty_score, related_context_ids,
+            reasons_json, matched_terms_json, scoring_version
+          )
+          VALUES (
+            $1, $2, $3, $4, $5,
+            $6, $7, $8, $9, $10,
+            $11, $12, $13
+          )
+          ON CONFLICT (user_id, source_item_id, scoring_version) DO UPDATE
+          SET
+            score = EXCLUDED.score,
+            importance_score = EXCLUDED.importance_score,
+            user_relevance_score = EXCLUDED.user_relevance_score,
+            time_sensitivity_score = EXCLUDED.time_sensitivity_score,
+            action_value_score = EXCLUDED.action_value_score,
+            novelty_score = EXCLUDED.novelty_score,
+            related_context_ids = EXCLUDED.related_context_ids,
+            reasons_json = EXCLUDED.reasons_json,
+            matched_terms_json = EXCLUDED.matched_terms_json,
+            updated_at = CURRENT_TIMESTAMP
+          RETURNING *
+        `,
+        [
+          id,
+          userId,
+          input.sourceItemId,
+          input.score,
+          input.importanceScore,
+          input.userRelevanceScore,
+          input.timeSensitivityScore,
+          input.actionValueScore,
+          input.noveltyScore,
+          input.relatedContextIds,
+          JSON.stringify(input.reasons),
+          JSON.stringify(input.matchedTerms),
+          input.scoringVersion,
+        ],
+      );
+      await insertAudit(client, {
+        userId,
+        actor,
+        action: existing.rowCount ? "update" : "create",
+        resourceType: "relevance_evaluation",
+        resourceId: id,
+        detail: {
+          sourceItemId: input.sourceItemId,
+          score: input.score,
+          scoringVersion: input.scoringVersion,
+          relatedContextIds: input.relatedContextIds,
+        },
+      });
+      await client.query("COMMIT");
+      return mapRelevanceEvaluation(
+        result.rows[0] as RelevanceEvaluationRow,
+      );
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async listRelevanceEvaluations(
+    userId: string,
+    filters: RelevanceEvaluationFilters,
+  ): Promise<RelevanceEvaluation[]> {
+    const clauses = ["user_id = $1"];
+    const values: unknown[] = [userId];
+    if (filters.sourceItemId) {
+      values.push(filters.sourceItemId);
+      clauses.push(`source_item_id = $${values.length}`);
+    }
+    if (filters.minimumScore !== undefined) {
+      values.push(filters.minimumScore);
+      clauses.push(`score >= $${values.length}`);
+    }
+    if (filters.scoringVersion) {
+      values.push(filters.scoringVersion);
+      clauses.push(`scoring_version = $${values.length}`);
+    }
+    values.push(filters.limit);
+    const result = await this.pool.query<RelevanceEvaluationRow>(
+      `
+        SELECT *
+        FROM relevance_evaluations
+        WHERE ${clauses.join(" AND ")}
+        ORDER BY score DESC, updated_at DESC
+        LIMIT $${values.length}
+      `,
+      values,
+    );
+    return result.rows.map(mapRelevanceEvaluation);
   }
 
   async listAuditEvents(

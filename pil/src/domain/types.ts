@@ -183,3 +183,50 @@ export interface CompleteSourceSyncInput {
   unchanged: number;
   notModified: boolean;
 }
+
+export interface ContextMatch {
+  contextItemId: string;
+  contextType: ContextType;
+  summary: string;
+  score: number;
+  matchedTerms: string[];
+}
+
+export interface RelevanceEvaluation {
+  id: string;
+  userId: string;
+  sourceItemId: string;
+  score: number;
+  importanceScore: number;
+  userRelevanceScore: number;
+  timeSensitivityScore: number;
+  actionValueScore: number;
+  noveltyScore: number;
+  relatedContextIds: string[];
+  reasons: string[];
+  matchedTerms: Record<string, string[]>;
+  scoringVersion: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface UpsertRelevanceEvaluationInput {
+  sourceItemId: string;
+  score: number;
+  importanceScore: number;
+  userRelevanceScore: number;
+  timeSensitivityScore: number;
+  actionValueScore: number;
+  noveltyScore: number;
+  relatedContextIds: string[];
+  reasons: string[];
+  matchedTerms: Record<string, string[]>;
+  scoringVersion: string;
+}
+
+export interface RelevanceEvaluationFilters {
+  sourceItemId?: string;
+  minimumScore?: number;
+  scoringVersion?: string;
+  limit: number;
+}

@@ -19,6 +19,11 @@ import {
 } from "./domain/types.js";
 import type { PilRepository } from "./repositories/pil-repository.js";
 import type { FeedSource } from "./services/feed-source.js";
+import {
+  evaluateSourceItem,
+  rankRelevantContexts,
+  RELEVANCE_SCORING_VERSION,
+} from "./services/relevance-engine.js";
 
 const uuidSchema = z.string().uuid();
 const dateSchema = z.iso.datetime({ offset: true });
@@ -246,6 +251,26 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     return { data: items };
   });
 
+  app.get("/v1/users/:userId/context/relevant", async (request) => {
+    const { userId } = userParamsSchema.parse(request.params);
+    await assertUserExists(repository, userId);
+    const query = z
+      .object({
+        q: z.string().min(1).max(4_000),
+        limit: z.coerce.number().int().min(1).max(50).default(10),
+      })
+      .parse(request.query);
+    const contexts = await repository.listContextItems(userId, {
+      status: "active",
+      approvalStatus: "approved",
+    });
+    return {
+      data: rankRelevantContexts(query.q, contexts, {
+        limit: query.limit,
+      }),
+    };
+  });
+
   app.patch(
     "/v1/users/:userId/context/:contextItemId",
     async (request) => {
@@ -430,6 +455,115 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       limit: query.limit,
     });
     return { data: items };
+  });
+
+  app.post(
+    "/v1/users/:userId/relevance-evaluations/run",
+    async (request) => {
+      const { userId } = userParamsSchema.parse(request.params);
+      await assertUserExists(repository, userId);
+      const input = z
+        .object({
+          connectionId: uuidSchema.optional(),
+          sourceItemIds: z
+            .array(uuidSchema)
+            .min(1)
+            .max(100)
+            .refine(
+              (ids) => new Set(ids).size === ids.length,
+              "sourceItemIds must be unique",
+            )
+            .optional(),
+          limit: z.number().int().min(1).max(100).default(50),
+        })
+        .refine(
+          (value) => !(value.connectionId && value.sourceItemIds),
+          "connectionId and sourceItemIds cannot be combined",
+        )
+        .parse(request.body ?? {});
+
+      if (input.connectionId) {
+        const connection = await repository.getSourceConnection(
+          userId,
+          input.connectionId,
+        );
+        if (!connection) {
+          throw new NotFoundError("Source connection not found");
+        }
+      }
+      const sourceItems = input.sourceItemIds
+        ? (
+            await Promise.all(
+              input.sourceItemIds.map((sourceItemId) =>
+                repository.getSourceItem(userId, sourceItemId),
+              ),
+            )
+          ).filter((item) => item !== null)
+        : await repository.listSourceItems(userId, {
+            ...(input.connectionId === undefined
+              ? {}
+              : { connectionId: input.connectionId }),
+            limit: input.limit,
+          });
+      if (
+        input.sourceItemIds &&
+        sourceItems.length !== input.sourceItemIds.length
+      ) {
+        throw new NotFoundError("One or more source items were not found");
+      }
+
+      const contexts = await repository.listContextItems(userId, {
+        status: "active",
+        approvalStatus: "approved",
+      });
+      const now = new Date();
+      const evaluations = [];
+      for (const sourceItem of sourceItems) {
+        evaluations.push(
+          await repository.upsertRelevanceEvaluation(
+            userId,
+            evaluateSourceItem(sourceItem, contexts, now),
+            getActor(request),
+          ),
+        );
+      }
+      evaluations.sort((left, right) => right.score - left.score);
+      return {
+        data: {
+          evaluated: evaluations.length,
+          contextCount: contexts.length,
+          scoringVersion: RELEVANCE_SCORING_VERSION,
+          evaluations,
+        },
+      };
+    },
+  );
+
+  app.get("/v1/users/:userId/relevance-evaluations", async (request) => {
+    const { userId } = userParamsSchema.parse(request.params);
+    await assertUserExists(repository, userId);
+    const query = z
+      .object({
+        sourceItemId: uuidSchema.optional(),
+        minimumScore: z.coerce.number().min(0).max(1).optional(),
+        scoringVersion: z.string().min(1).max(64).optional(),
+        limit: z.coerce.number().int().min(1).max(200).default(50),
+      })
+      .parse(request.query);
+    return {
+      data: await repository.listRelevanceEvaluations(userId, {
+        ...(query.sourceItemId === undefined
+          ? {}
+          : { sourceItemId: query.sourceItemId }),
+        ...(query.minimumScore === undefined
+          ? {}
+          : { minimumScore: query.minimumScore }),
+        ...(query.scoringVersion === undefined
+          ? {}
+          : { scoringVersion: query.scoringVersion }),
+        limit: query.limit,
+      }),
+    };
   });
 
   app.get("/v1/users/:userId/audit-events", async (request) => {

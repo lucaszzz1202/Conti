@@ -15,10 +15,13 @@ import type {
   CreateContextItemInput,
   CreateSourceConnectionInput,
   CreateUserInput,
+  RelevanceEvaluation,
+  RelevanceEvaluationFilters,
   SourceConnection,
   SourceItem,
   SourceItemFilters,
   SourceItemUpsertResult,
+  UpsertRelevanceEvaluationInput,
   UpsertSourceItemInput,
   UpdateContextItemInput,
   User,
@@ -38,6 +41,10 @@ export class InMemoryPilRepository implements PilRepository {
   private readonly contextItems = new Map<string, ContextItem>();
   private readonly sourceConnections = new Map<string, SourceConnection>();
   private readonly sourceItems = new Map<string, SourceItem>();
+  private readonly relevanceEvaluations = new Map<
+    string,
+    RelevanceEvaluation
+  >();
   private readonly auditEvents: AuditEvent[] = [];
 
   private addAudit(
@@ -415,6 +422,90 @@ export class InMemoryPilRepository implements PilRepository {
         (left, right) =>
           (right.publishedAt?.getTime() ?? right.fetchedAt.getTime()) -
           (left.publishedAt?.getTime() ?? left.fetchedAt.getTime()),
+      )
+      .slice(0, filters.limit)
+      .map(clone);
+  }
+
+  async getSourceItem(
+    userId: string,
+    sourceItemId: string,
+  ): Promise<SourceItem | null> {
+    const item = this.sourceItems.get(sourceItemId);
+    return item?.userId === userId ? clone(item) : null;
+  }
+
+  async upsertRelevanceEvaluation(
+    userId: string,
+    input: UpsertRelevanceEvaluationInput,
+    actor: Actor,
+  ): Promise<RelevanceEvaluation> {
+    const existing = [...this.relevanceEvaluations.values()].find(
+      (evaluation) =>
+        evaluation.userId === userId &&
+        evaluation.sourceItemId === input.sourceItemId &&
+        evaluation.scoringVersion === input.scoringVersion,
+    );
+    const now = new Date();
+    const evaluation: RelevanceEvaluation = {
+      id: existing?.id ?? randomUUID(),
+      userId,
+      sourceItemId: input.sourceItemId,
+      score: input.score,
+      importanceScore: input.importanceScore,
+      userRelevanceScore: input.userRelevanceScore,
+      timeSensitivityScore: input.timeSensitivityScore,
+      actionValueScore: input.actionValueScore,
+      noveltyScore: input.noveltyScore,
+      relatedContextIds: clone(input.relatedContextIds),
+      reasons: clone(input.reasons),
+      matchedTerms: clone(input.matchedTerms),
+      scoringVersion: input.scoringVersion,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.relevanceEvaluations.set(evaluation.id, evaluation);
+    this.addAudit(
+      userId,
+      actor,
+      existing ? "update" : "create",
+      "relevance_evaluation",
+      evaluation.id,
+      {
+        sourceItemId: input.sourceItemId,
+        score: input.score,
+        scoringVersion: input.scoringVersion,
+        relatedContextIds: input.relatedContextIds,
+      },
+    );
+    return clone(evaluation);
+  }
+
+  async listRelevanceEvaluations(
+    userId: string,
+    filters: RelevanceEvaluationFilters,
+  ): Promise<RelevanceEvaluation[]> {
+    return [...this.relevanceEvaluations.values()]
+      .filter((evaluation) => evaluation.userId === userId)
+      .filter(
+        (evaluation) =>
+          !filters.sourceItemId ||
+          evaluation.sourceItemId === filters.sourceItemId,
+      )
+      .filter(
+        (evaluation) =>
+          filters.minimumScore === undefined ||
+          evaluation.score >= filters.minimumScore,
+      )
+      .filter(
+        (evaluation) =>
+          !filters.scoringVersion ||
+          evaluation.scoringVersion === filters.scoringVersion,
+      )
+      .sort(
+        (left, right) =>
+          right.score - left.score ||
+          right.updatedAt.getTime() - left.updatedAt.getTime(),
       )
       .slice(0, filters.limit)
       .map(clone);

@@ -7,10 +7,13 @@ import type {
   CreateContextItemInput,
   CreateSourceConnectionInput,
   CreateUserInput,
+  RelevanceEvaluation,
+  RelevanceEvaluationFilters,
   SourceConnection,
   SourceItem,
   SourceItemFilters,
   SourceItemUpsertResult,
+  UpsertRelevanceEvaluationInput,
   UpsertSourceItemInput,
   UpdateContextItemInput,
   User,
@@ -86,6 +89,19 @@ export interface PilRepository {
     userId: string,
     filters: SourceItemFilters,
   ): Promise<SourceItem[]>;
+
+  getSourceItem(userId: string, sourceItemId: string): Promise<SourceItem | null>;
+
+  upsertRelevanceEvaluation(
+    userId: string,
+    input: UpsertRelevanceEvaluationInput,
+    actor: Actor,
+  ): Promise<RelevanceEvaluation>;
+
+  listRelevanceEvaluations(
+    userId: string,
+    filters: RelevanceEvaluationFilters,
+  ): Promise<RelevanceEvaluation[]>;
 
   listAuditEvents(userId: string, limit: number): Promise<AuditEvent[]>;
 }

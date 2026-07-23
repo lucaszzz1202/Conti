@@ -15,6 +15,7 @@ Sprint 1 已完成 User Context 核心，Sprint 2 已开始真实信息源接入
 - PostgreSQL 数据迁移与约束
 - 自动化测试与开发机真实数据库验证
 - RSS 2.0 / Atom Feed 连接、同步、标准化与去重
+- 当前有效 Context 检索与可解释相关性评估
 
 后端代码和启动说明位于 [`pil/`](./pil/)。
 
@@ -32,4 +33,5 @@ RSS / Atom Source Connection
 → Source Item 标准化与去重
 → User Context 检索
 → 可解释的 Relevance Evaluation
+→ Daily Brief
 ```

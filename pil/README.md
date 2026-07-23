@@ -11,6 +11,8 @@ Personal Intelligence Layer 的可运行后端，当前实现 User Context 与 R
 - Feed Item 标准化、内容更新与幂等去重
 - ETag 与 Last-Modified 条件请求
 - 私网地址、重定向、超时和响应大小保护
+- 当前有效 Context 的确定性检索
+- 带分项、理由、命中词和版本的 Relevance Evaluation
 - PostgreSQL 数据约束与迁移校验
 
 ## 本地启动
@@ -42,6 +44,7 @@ curl http://127.0.0.1:3000/health
 | `GET` | `/v1/users/:userId` | 查询用户 |
 | `POST` | `/v1/users/:userId/context` | 新增上下文 |
 | `GET` | `/v1/users/:userId/context` | 查询上下文与历史 |
+| `GET` | `/v1/users/:userId/context/relevant` | 按查询检索当前有效 Context |
 | `PATCH` | `/v1/users/:userId/context/:contextItemId` | 创建新版本并替代旧版本 |
 | `DELETE` | `/v1/users/:userId/context/:contextItemId` | 撤销上下文 |
 | `POST` | `/v1/users/:userId/source-connections` | 创建 RSS/Atom 连接 |
@@ -49,6 +52,8 @@ curl http://127.0.0.1:3000/health
 | `POST` | `/v1/users/:userId/source-connections/:connectionId/sync` | 同步 Feed |
 | `DELETE` | `/v1/users/:userId/source-connections/:connectionId` | 撤销连接 |
 | `GET` | `/v1/users/:userId/source-items` | 查询标准化信息条目 |
+| `POST` | `/v1/users/:userId/relevance-evaluations/run` | 批量执行相关性评估 |
+| `GET` | `/v1/users/:userId/relevance-evaluations` | 查询和筛选评估结果 |
 | `GET` | `/v1/users/:userId/audit-events` | 查询审计记录 |
 
 写请求可以通过请求头标记操作者：
@@ -101,6 +106,33 @@ curl -X POST \
 解析到保留的 `198.18.0.0/15` 网段，可以显式设置
 `FEED_ALLOW_PROXY_FAKE_IPS=true`；生产环境应保持关闭。
 
+## 相关性评估
+
+`heuristic-v1` 只使用已批准、状态为 `active` 且当前处于有效期内的 Context。
+输出包含：
+
+- 总分和 Importance、User Relevance、Time Sensitivity、Action Value、Novelty
+  五个分项
+- `relatedContextIds`
+- 中文判断理由
+- 每条 Context 实际命中的词
+- `scoringVersion`
+
+第一版权重如下：
+
+```text
+Score =
+  Importance × 0.10
+  + User Relevance × 0.65
+  + Time Sensitivity × 0.10
+  + Action Value × 0.10
+  + Novelty × 0.05
+```
+
+如果 User Relevance 低于 `0.15`，总分强制为 `0`，避免只命中平台名称等通用词
+就进入候选集。同一 Source Item 使用相同评分版本重复运行时更新原评估，不产生
+重复记录。
+
 ## 质量检查
 
 ```bash
@@ -110,4 +142,5 @@ npm run build
 ```
 
 测试包含 API 生命周期、用户数据隔离、时间范围校验、RSS/Atom 解析、重复同步、
-私网地址保护，以及真实 PostgreSQL 语法兼容的数据迁移测试。
+私网地址保护、Context 有效期、相关性评分与幂等重算，以及真实 PostgreSQL
+语法兼容的数据迁移测试。

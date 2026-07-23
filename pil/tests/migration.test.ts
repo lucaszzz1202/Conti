@@ -29,6 +29,7 @@ describe("PostgreSQL migration", () => {
     expect(tables.rows.map((row) => row.table_name)).toEqual([
       "audit_events",
       "context_items",
+      "relevance_evaluations",
       "source_connections",
       "source_items",
       "users",
@@ -138,6 +139,57 @@ describe("PostgreSQL migration", () => {
             'Duplicate',
             'Duplicate',
             repeat('b', 64)
+          )
+        `,
+        [userId],
+      ),
+    ).rejects.toThrow();
+
+    await database.query(
+      `
+        INSERT INTO relevance_evaluations (
+          id, user_id, source_item_id, score, importance_score,
+          user_relevance_score, time_sensitivity_score, action_value_score,
+          novelty_score, related_context_ids, reasons_json,
+          matched_terms_json, scoring_version
+        )
+        VALUES (
+          '77777777-7777-4777-8777-777777777777',
+          $1,
+          '55555555-5555-4555-8555-555555555555',
+          0.8,
+          0.7,
+          0.9,
+          0.8,
+          0.6,
+          1,
+          ARRAY['22222222-2222-4222-8222-222222222222']::UUID[],
+          '["Matched goal"]'::JSONB,
+          '{}'::JSONB,
+          'heuristic-v1'
+        )
+      `,
+      [userId],
+    );
+    await expect(
+      database.query(
+        `
+          INSERT INTO relevance_evaluations (
+            id, user_id, source_item_id, score, importance_score,
+            user_relevance_score, time_sensitivity_score, action_value_score,
+            novelty_score, scoring_version
+          )
+          VALUES (
+            '88888888-8888-4888-8888-888888888888',
+            $1,
+            '55555555-5555-4555-8555-555555555555',
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            1,
+            'heuristic-v1'
           )
         `,
         [userId],

@@ -210,4 +210,71 @@ describe("Source API", () => {
       lastError: "Feed unavailable",
     });
   });
+
+  it("retrieves context and runs idempotent explainable evaluations", async () => {
+    const userId = await createUser();
+    const contextResponse = await app.inject({
+      method: "POST",
+      url: `/v1/users/${userId}/context`,
+      payload: {
+        contextType: "goal",
+        key: "primary_goal",
+        value: { topic: "AI agent platform" },
+        summary: "Build an AI agent platform",
+        approvalStatus: "approved",
+      },
+    });
+    const contextItemId = contextResponse.json().data.id as string;
+    const connectionId = await createConnection(userId);
+    await app.inject({
+      method: "POST",
+      url: `/v1/users/${userId}/source-connections/${connectionId}/sync`,
+    });
+
+    const retrievalResponse = await app.inject({
+      method: "GET",
+      url: `/v1/users/${userId}/context/relevant?q=agent%20platform%20roadmap`,
+    });
+    expect(retrievalResponse.statusCode).toBe(200);
+    expect(retrievalResponse.json().data[0]).toMatchObject({
+      contextItemId,
+      contextType: "goal",
+    });
+
+    const runEvaluation = () =>
+      app.inject({
+        method: "POST",
+        url: `/v1/users/${userId}/relevance-evaluations/run`,
+        payload: { connectionId },
+      });
+    const firstRun = await runEvaluation();
+    expect(firstRun.statusCode).toBe(200);
+    expect(firstRun.json().data).toMatchObject({
+      evaluated: 2,
+      scoringVersion: "heuristic-v1",
+    });
+    expect(firstRun.json().data.evaluations[0]).toMatchObject({
+      sourceItemId: expect.any(String),
+      scoringVersion: "heuristic-v1",
+    });
+    expect(firstRun.json().data.evaluations[0].score).toBeGreaterThan(0);
+    expect(firstRun.json().data.evaluations[0].relatedContextIds).toContain(
+      contextItemId,
+    );
+
+    await runEvaluation();
+    const evaluationsResponse = await app.inject({
+      method: "GET",
+      url: `/v1/users/${userId}/relevance-evaluations?minimumScore=0.01`,
+    });
+    expect(evaluationsResponse.statusCode).toBe(200);
+    expect(evaluationsResponse.json().data).toHaveLength(1);
+    expect(evaluationsResponse.json().data[0].reasons[0]).toContain("目标");
+
+    const allEvaluationsResponse = await app.inject({
+      method: "GET",
+      url: `/v1/users/${userId}/relevance-evaluations`,
+    });
+    expect(allEvaluationsResponse.json().data).toHaveLength(2);
+  });
 });

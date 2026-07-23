@@ -35,6 +35,12 @@ const envSchema = z.object({
     .min(1)
     .max(50)
     .default(12),
+  BRIEF_LOOKBACK_HOURS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(168)
+    .default(72),
 }).superRefine((value, context) => {
   if (
     (value.AI_GATEWAY_BASE_URL && !value.AI_GATEWAY_API_KEY) ||

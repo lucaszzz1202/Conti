@@ -19,12 +19,14 @@ import {
 } from "./domain/types.js";
 import type { PilRepository } from "./repositories/pil-repository.js";
 import type { FeedSource } from "./services/feed-source.js";
+import type { BriefService } from "./services/brief-service.js";
 import {
   type RelevanceService,
 } from "./services/relevance-engine.js";
 
 const uuidSchema = z.string().uuid();
 const dateSchema = z.iso.datetime({ offset: true });
+const briefDateSchema = z.iso.date();
 
 const actorTypeSchema = z.enum(["user", "agent", "system", "admin"]);
 
@@ -83,6 +85,10 @@ const sourceConnectionParamsSchema = z.object({
   userId: uuidSchema,
   connectionId: uuidSchema,
 });
+const briefParamsSchema = z.object({
+  userId: uuidSchema,
+  briefDate: briefDateSchema,
+});
 
 const createSourceConnectionSchema = z.object({
   connectorType: z.literal("rss").default("rss"),
@@ -122,6 +128,7 @@ export interface BuildAppOptions {
   repository: PilRepository;
   feedSource?: FeedSource;
   relevanceService?: RelevanceService;
+  briefService?: BriefService;
   logger?: boolean;
 }
 
@@ -136,6 +143,13 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       );
     }
     return options.relevanceService;
+  };
+
+  const requireBriefService = (): BriefService => {
+    if (!options.briefService) {
+      throw new ServiceUnavailableError("Brief service is not configured");
+    }
+    return options.briefService;
   };
 
   app.setErrorHandler((error, _request, reply) => {
@@ -586,6 +600,46 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
           : { scoringVersion: query.scoringVersion }),
         limit: query.limit,
       }),
+    };
+  });
+
+  app.post("/v1/users/:userId/briefs/generate", async (request, reply) => {
+    const { userId } = userParamsSchema.parse(request.params);
+    const user = await repository.getUser(userId);
+    if (!user) throw new NotFoundError("User not found");
+    const input = z
+      .object({
+        briefDate: briefDateSchema.optional(),
+        minimumScore: z.number().min(0).max(1).default(0.45),
+        candidateLimit: z.number().int().min(1).max(50).default(12),
+        itemLimit: z.number().int().min(1).max(5).default(5),
+      })
+      .parse(request.body ?? {});
+    const result = await requireBriefService().generate(
+      user,
+      {
+        ...(input.briefDate ? { briefDate: input.briefDate } : {}),
+        minimumScore: input.minimumScore,
+        candidateLimit: input.candidateLimit,
+        itemLimit: input.itemLimit,
+      },
+      getActor(request),
+    );
+    return reply.code(result.created ? 201 : 200).send({ data: result });
+  });
+
+  app.get("/v1/users/:userId/briefs/today", async (request) => {
+    const { userId } = userParamsSchema.parse(request.params);
+    const user = await repository.getUser(userId);
+    if (!user) throw new NotFoundError("User not found");
+    return { data: await requireBriefService().getToday(user) };
+  });
+
+  app.get("/v1/users/:userId/briefs/:briefDate", async (request) => {
+    const { userId, briefDate } = briefParamsSchema.parse(request.params);
+    await assertUserExists(repository, userId);
+    return {
+      data: await requireBriefService().getByDate(userId, briefDate),
     };
   });
 

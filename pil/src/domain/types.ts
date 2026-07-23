@@ -271,3 +271,84 @@ export interface RelevanceEvaluationFilters {
   scoringVersion?: string;
   limit: number;
 }
+
+export type BriefStatus = "generating" | "ready" | "delivered" | "failed";
+export type BriefImpactType =
+  | "opportunity"
+  | "risk"
+  | "watch"
+  | "no_action";
+
+export interface BriefItemCitation {
+  sourceUrl: string;
+  sourceTitle: string;
+  publishedAt: string | null;
+  sourceItemId: string;
+}
+
+export interface BriefItem {
+  id: string;
+  userId: string;
+  briefId: string;
+  sourceItemId: string;
+  relevanceEvaluationId: string;
+  rank: number;
+  whatHappened: string;
+  whyItMatters: string;
+  impactType: BriefImpactType;
+  suggestedAction: string;
+  relatedContextIds: string[];
+  citations: BriefItemCitation[];
+  uncertainty: number;
+  createdAt: Date;
+}
+
+export interface Brief {
+  id: string;
+  userId: string;
+  briefDate: string;
+  status: BriefStatus;
+  summary: string;
+  generationVersion: string;
+  generationModel: string;
+  promptVersion: string;
+  inputEvaluationIds: string[];
+  generation: Record<string, unknown>;
+  failureMessage: string | null;
+  deliveredAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+  items: BriefItem[];
+}
+
+export interface BriefCandidate {
+  evaluation: RelevanceEvaluation;
+  sourceItem: SourceItem;
+}
+
+export interface BeginBriefGenerationInput {
+  briefDate: string;
+  generationVersion: string;
+  generationModel: string;
+  promptVersion: string;
+}
+
+export interface GeneratedBriefItemInput {
+  sourceItemId: string;
+  relevanceEvaluationId: string;
+  rank: number;
+  whatHappened: string;
+  whyItMatters: string;
+  impactType: BriefImpactType;
+  suggestedAction: string;
+  relatedContextIds: string[];
+  citations: BriefItemCitation[];
+  uncertainty: number;
+}
+
+export interface CompleteBriefInput {
+  summary: string;
+  inputEvaluationIds: string[];
+  generation: Record<string, unknown>;
+  items: GeneratedBriefItemInput[];
+}

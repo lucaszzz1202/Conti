@@ -44,6 +44,8 @@ describe("PostgreSQL migration", () => {
     `);
     expect(tables.rows.map((row) => row.table_name)).toEqual([
       "audit_events",
+      "brief_items",
+      "briefs",
       "context_items",
       "relevance_evaluations",
       "source_connections",
@@ -216,6 +218,79 @@ describe("PostgreSQL migration", () => {
             'relevance-judge-v1',
             '{}'::JSONB,
             '{}'::JSONB
+          )
+        `,
+        [userId],
+      ),
+    ).rejects.toThrow();
+
+    await database.query(
+      `
+        INSERT INTO briefs (
+          id, user_id, brief_date, status, summary,
+          generation_version, generation_model, prompt_version,
+          input_evaluation_ids
+        )
+        VALUES (
+          '99999999-9999-4999-8999-999999999999',
+          $1,
+          '2026-07-23',
+          'ready',
+          'Test brief',
+          'daily-brief-v1',
+          'test-model',
+          'daily-brief-editor-v1',
+          ARRAY['77777777-7777-4777-8777-777777777777']::UUID[]
+        )
+      `,
+      [userId],
+    );
+    await database.query(
+      `
+        INSERT INTO brief_items (
+          id, user_id, brief_id, source_item_id,
+          relevance_evaluation_id, rank, what_happened,
+          why_it_matters, impact_type, suggested_action,
+          related_context_ids, citations_json, uncertainty
+        )
+        VALUES (
+          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          $1,
+          '99999999-9999-4999-8999-999999999999',
+          '55555555-5555-4555-8555-555555555555',
+          '77777777-7777-4777-8777-777777777777',
+          1,
+          'What happened',
+          'Why it matters',
+          'opportunity',
+          'Test the change',
+          ARRAY['22222222-2222-4222-8222-222222222222']::UUID[],
+          '[{"sourceUrl":"https://example.com/item-1"}]'::JSONB,
+          0.2
+        )
+      `,
+      [userId],
+    );
+    await expect(
+      database.query(
+        `
+          INSERT INTO brief_items (
+            id, user_id, brief_id, source_item_id,
+            relevance_evaluation_id, rank, what_happened,
+            why_it_matters, impact_type, suggested_action, uncertainty
+          )
+          VALUES (
+            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            $1,
+            '99999999-9999-4999-8999-999999999999',
+            '55555555-5555-4555-8555-555555555555',
+            '77777777-7777-4777-8777-777777777777',
+            1,
+            'Duplicate',
+            'Duplicate',
+            'watch',
+            'No action',
+            0.2
           )
         `,
         [userId],

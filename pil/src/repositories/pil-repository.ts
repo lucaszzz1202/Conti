@@ -1,6 +1,10 @@
 import type {
   Actor,
   AuditEvent,
+  BeginBriefGenerationInput,
+  Brief,
+  BriefCandidate,
+  CompleteBriefInput,
   CompleteSourceSyncInput,
   ContextItem,
   ContextItemFilters,
@@ -128,6 +132,37 @@ export interface PilRepository {
     sourceItem: SourceItem,
     queryEmbedding: number[],
   ): Promise<NearestSourceItem | null>;
+
+  listBriefCandidates(
+    userId: string,
+    briefDate: string,
+    timezone: string,
+    lookbackHours: number,
+    scoringVersion: string,
+    minimumScore: number,
+    limit: number,
+  ): Promise<BriefCandidate[]>;
+
+  getBriefByDate(userId: string, briefDate: string): Promise<Brief | null>;
+
+  beginBriefGeneration(
+    userId: string,
+    input: BeginBriefGenerationInput,
+    actor: Actor,
+  ): Promise<{ brief: Brief; created: boolean }>;
+
+  completeBrief(
+    userId: string,
+    briefId: string,
+    input: CompleteBriefInput,
+    actor: Actor,
+  ): Promise<Brief>;
+
+  failBrief(
+    userId: string,
+    briefId: string,
+    message: string,
+  ): Promise<void>;
 
   upsertRelevanceEvaluation(
     userId: string,

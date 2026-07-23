@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { UpstreamError } from "../domain/errors.js";
 import type {
+  BriefCandidate,
+  BriefImpactType,
   HybridContextCandidate,
   RelevanceJudgement,
   SourceItem,
@@ -46,6 +48,40 @@ const chatResponseSchema = z.object({
     .min(1),
 });
 
+const generatedBriefSchema = z.object({
+  summary: z.string().min(1).max(1_000),
+  items: z
+    .array(
+      z.object({
+        relevanceEvaluationId: z.string().uuid(),
+        whatHappened: z.string().min(1).max(1_000),
+        whyItMatters: z.string().min(1).max(1_000),
+        impactType: z.enum([
+          "opportunity",
+          "risk",
+          "watch",
+          "no_action",
+        ]),
+        suggestedAction: z.string().min(1).max(1_000),
+        uncertainty: z.number().min(0).max(1),
+      }),
+    )
+    .min(1)
+    .max(5),
+});
+
+export interface GeneratedBriefDraft {
+  summary: string;
+  items: Array<{
+    relevanceEvaluationId: string;
+    whatHappened: string;
+    whyItMatters: string;
+    impactType: BriefImpactType;
+    suggestedAction: string;
+    uncertainty: number;
+  }>;
+}
+
 export interface EmbeddingProvider {
   readonly model: string;
   readonly dimensions: number;
@@ -63,6 +99,16 @@ export interface RelevanceJudge {
   }): Promise<RelevanceJudgement>;
 }
 
+export interface BriefWriter {
+  generateBrief(input: {
+    briefDate: string;
+    locale: string;
+    timezone: string;
+    candidates: BriefCandidate[];
+    itemLimit: number;
+  }): Promise<GeneratedBriefDraft>;
+}
+
 export interface AiGatewayOptions {
   baseUrl: string;
   apiKey: string;
@@ -73,7 +119,7 @@ export interface AiGatewayOptions {
 }
 
 export class OpenAiCompatibleGateway
-  implements EmbeddingProvider, RelevanceJudge
+  implements EmbeddingProvider, RelevanceJudge, BriefWriter
 {
   readonly model: string;
   readonly dimensions: number;
@@ -310,6 +356,147 @@ export class OpenAiCompatibleGateway
     } catch {
       throw new UpstreamError(
         "Judge response does not match the required schema",
+      );
+    }
+  }
+
+  async generateBrief(input: {
+    briefDate: string;
+    locale: string;
+    timezone: string;
+    candidates: BriefCandidate[];
+    itemLimit: number;
+  }): Promise<GeneratedBriefDraft> {
+    const candidates = input.candidates.map(({ evaluation, sourceItem }) => ({
+      relevanceEvaluationId: evaluation.id,
+      score: evaluation.score,
+      source: {
+        title: sourceItem.title,
+        content: sourceItem.contentText.slice(0, 8_000),
+        url: sourceItem.sourceUrl,
+        publishedAt: sourceItem.publishedAt?.toISOString() ?? null,
+      },
+      relevance: {
+        relatedContextIds: evaluation.relatedContextIds,
+        reasons: evaluation.reasons,
+        evidence:
+          "evidence" in evaluation.judgement
+            ? evaluation.judgement.evidence
+            : [],
+        uncertainty:
+          "uncertainty" in evaluation.judgement
+            ? evaluation.judgement.uncertainty
+            : 1,
+        actionValueScore: evaluation.actionValueScore,
+        timeSensitivityScore: evaluation.timeSensitivityScore,
+        noveltyScore: evaluation.noveltyScore,
+      },
+    }));
+    let response: z.infer<typeof chatResponseSchema>;
+    try {
+      response = chatResponseSchema.parse(
+        await this.request("/chat/completions", {
+          model: this.judgeModel,
+          messages: [
+            {
+              role: "system",
+              content:
+                "你是 Personal Intelligence Layer 的 Daily Brief 编辑。只使用候选项中已经验证的来源事实、相关性理由和证据。宁可少，不可泛。每条必须说明发生了什么、为什么与用户的具体 Context 有关、影响类型和一个低成本可执行动作。不补充外部事实，不夸大，不把模型推断写成来源事实；不确定时提高 uncertainty。只返回符合 JSON Schema 的对象。",
+            },
+            {
+              role: "user",
+              content: JSON.stringify({
+                briefDate: input.briefDate,
+                locale: input.locale,
+                timezone: input.timezone,
+                itemLimit: input.itemLimit,
+                candidates,
+                requirements: {
+                  selection:
+                    "最多 itemLimit 条。优先高相关、高行动价值、时间敏感且不重复的候选。",
+                  suggestedAction:
+                    "必须具体、低成本、可在短时间内完成；若无须行动，明确写继续观察什么。",
+                  references:
+                    "relevanceEvaluationId 只能来自 candidates。",
+                },
+              }),
+            },
+          ],
+          response_format: {
+            type: "json_schema",
+            json_schema: {
+              name: "pil_daily_brief",
+              strict: true,
+              schema: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  summary: { type: "string" },
+                  items: {
+                    type: "array",
+                    minItems: 1,
+                    maxItems: input.itemLimit,
+                    items: {
+                      type: "object",
+                      additionalProperties: false,
+                      properties: {
+                        relevanceEvaluationId: {
+                          type: "string",
+                          format: "uuid",
+                        },
+                        whatHappened: { type: "string" },
+                        whyItMatters: { type: "string" },
+                        impactType: {
+                          type: "string",
+                          enum: [
+                            "opportunity",
+                            "risk",
+                            "watch",
+                            "no_action",
+                          ],
+                        },
+                        suggestedAction: { type: "string" },
+                        uncertainty: {
+                          type: "number",
+                          minimum: 0,
+                          maximum: 1,
+                        },
+                      },
+                      required: [
+                        "relevanceEvaluationId",
+                        "whatHappened",
+                        "whyItMatters",
+                        "impactType",
+                        "suggestedAction",
+                        "uncertainty",
+                      ],
+                    },
+                  },
+                },
+                required: ["summary", "items"],
+              },
+            },
+          },
+        }),
+      );
+    } catch (error) {
+      if (error instanceof UpstreamError) throw error;
+      throw new UpstreamError(
+        "Brief generator endpoint returned an invalid response",
+      );
+    }
+
+    let content: unknown;
+    try {
+      content = JSON.parse(response.choices[0]?.message.content ?? "");
+    } catch {
+      throw new UpstreamError("Brief generator returned invalid JSON");
+    }
+    try {
+      return generatedBriefSchema.parse(content);
+    } catch {
+      throw new UpstreamError(
+        "Brief generator response does not match the required schema",
       );
     }
   }

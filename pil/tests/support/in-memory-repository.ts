@@ -8,7 +8,11 @@ import type {
   Actor,
   ApprovalStatus,
   AuditEvent,
+  BeginBriefGenerationInput,
+  Brief,
+  BriefCandidate,
   CompleteSourceSyncInput,
+  CompleteBriefInput,
   ContextItem,
   ContextItemFilters,
   ContextStatus,
@@ -78,6 +82,7 @@ export class InMemoryPilRepository implements PilRepository {
     string,
     { embedding: number[]; model: string; contentHash: string }
   >();
+  private readonly briefs = new Map<string, Brief>();
   private readonly relevanceEvaluations = new Map<
     string,
     RelevanceEvaluation
@@ -608,6 +613,159 @@ export class InMemoryPilRepository implements PilRepository {
       })
       .sort((left, right) => right.similarity - left.similarity);
     return candidates[0] ? clone(candidates[0]) : null;
+  }
+
+  async listBriefCandidates(
+    userId: string,
+    briefDate: string,
+    _timezone: string,
+    lookbackHours: number,
+    scoringVersion: string,
+    minimumScore: number,
+    limit: number,
+  ): Promise<BriefCandidate[]> {
+    const end =
+      new Date(`${briefDate}T00:00:00.000Z`).getTime() + 24 * 3_600_000;
+    const start = end - lookbackHours * 3_600_000;
+    const seenHashes = new Set<string>();
+    return [...this.relevanceEvaluations.values()]
+      .filter(
+        (evaluation) =>
+          evaluation.userId === userId &&
+          evaluation.scoringVersion === scoringVersion &&
+          evaluation.score >= minimumScore &&
+          evaluation.userRelevanceScore >= 0.45 &&
+          evaluation.relatedContextIds.length > 0 &&
+          evaluation.judgement.keep === true,
+      )
+      .flatMap((evaluation) => {
+        const sourceItem = this.sourceItems.get(evaluation.sourceItemId);
+        if (!sourceItem) return [];
+        const timestamp =
+          sourceItem.publishedAt?.getTime() ?? sourceItem.fetchedAt.getTime();
+        return timestamp >= start && timestamp < end
+          ? [{ evaluation, sourceItem }]
+          : [];
+      })
+      .sort(
+        (left, right) =>
+          right.evaluation.score - left.evaluation.score ||
+          (right.sourceItem.publishedAt?.getTime() ??
+            right.sourceItem.fetchedAt.getTime()) -
+            (left.sourceItem.publishedAt?.getTime() ??
+              left.sourceItem.fetchedAt.getTime()),
+      )
+      .filter((candidate) => {
+        if (seenHashes.has(candidate.sourceItem.contentHash)) return false;
+        seenHashes.add(candidate.sourceItem.contentHash);
+        return true;
+      })
+      .slice(0, limit)
+      .map(clone);
+  }
+
+  async getBriefByDate(
+    userId: string,
+    briefDate: string,
+  ): Promise<Brief | null> {
+    const brief = [...this.briefs.values()].find(
+      (candidate) =>
+        candidate.userId === userId &&
+        candidate.briefDate === briefDate,
+    );
+    return brief ? clone(brief) : null;
+  }
+
+  async beginBriefGeneration(
+    userId: string,
+    input: BeginBriefGenerationInput,
+    actor: Actor,
+  ): Promise<{ brief: Brief; created: boolean }> {
+    const existing = await this.getBriefByDate(userId, input.briefDate);
+    if (existing && existing.status !== "failed") {
+      return { brief: existing, created: false };
+    }
+    const now = new Date();
+    const brief: Brief = {
+      id: existing?.id ?? randomUUID(),
+      userId,
+      briefDate: input.briefDate,
+      status: "generating",
+      summary: "",
+      generationVersion: input.generationVersion,
+      generationModel: input.generationModel,
+      promptVersion: input.promptVersion,
+      inputEvaluationIds: [],
+      generation: {},
+      failureMessage: null,
+      deliveredAt: null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      items: [],
+    };
+    this.briefs.set(brief.id, brief);
+    this.addAudit(
+      userId,
+      actor,
+      existing ? "update" : "create",
+      "brief",
+      brief.id,
+      { briefDate: brief.briefDate },
+    );
+    return { brief: clone(brief), created: true };
+  }
+
+  async completeBrief(
+    userId: string,
+    briefId: string,
+    input: CompleteBriefInput,
+    actor: Actor,
+  ): Promise<Brief> {
+    const brief = this.briefs.get(briefId);
+    if (brief?.userId !== userId || brief.status !== "generating") {
+      throw new ConflictError("Brief is not in generating state");
+    }
+    const now = new Date();
+    brief.status = "ready";
+    brief.summary = input.summary;
+    brief.inputEvaluationIds = clone(input.inputEvaluationIds);
+    brief.generation = clone(input.generation);
+    brief.failureMessage = null;
+    brief.updatedAt = now;
+    brief.items = input.items.map((item) => ({
+      id: randomUUID(),
+      userId,
+      briefId,
+      sourceItemId: item.sourceItemId,
+      relevanceEvaluationId: item.relevanceEvaluationId,
+      rank: item.rank,
+      whatHappened: item.whatHappened,
+      whyItMatters: item.whyItMatters,
+      impactType: item.impactType,
+      suggestedAction: item.suggestedAction,
+      relatedContextIds: clone(item.relatedContextIds),
+      citations: clone(item.citations),
+      uncertainty: item.uncertainty,
+      createdAt: now,
+    }));
+    this.addAudit(userId, actor, "update", "brief", brief.id, {
+      operation: "complete_generation",
+      itemCount: brief.items.length,
+    });
+    return clone(brief);
+  }
+
+  async failBrief(
+    userId: string,
+    briefId: string,
+    message: string,
+  ): Promise<void> {
+    const brief = this.briefs.get(briefId);
+    if (brief?.userId === userId && brief.status === "generating") {
+      brief.status = "failed";
+      brief.failureMessage = message.slice(0, 2_000);
+      brief.updatedAt = new Date();
+    }
   }
 
   async upsertRelevanceEvaluation(

@@ -9,7 +9,12 @@ import type {
   Actor,
   ApprovalStatus,
   AuditEvent,
+  BeginBriefGenerationInput,
+  Brief,
+  BriefCandidate,
+  BriefItem,
   CompleteSourceSyncInput,
+  CompleteBriefInput,
   ContextItem,
   ContextItemFilters,
   ContextStatus,
@@ -132,6 +137,56 @@ interface HybridContextCandidateRow extends ContextItemRow {
   lexical_similarity: string | number | null;
 }
 
+interface BriefRow {
+  id: string;
+  user_id: string;
+  brief_date: string | Date;
+  status: Brief["status"];
+  summary: string;
+  generation_version: string;
+  generation_model: string;
+  prompt_version: string;
+  input_evaluation_ids: string[];
+  generation_json: Record<string, unknown>;
+  failure_message: string | null;
+  delivered_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+interface BriefItemRow {
+  id: string;
+  user_id: string;
+  brief_id: string;
+  source_item_id: string;
+  relevance_evaluation_id: string;
+  rank: number;
+  what_happened: string;
+  why_it_matters: string;
+  impact_type: BriefItem["impactType"];
+  suggested_action: string;
+  related_context_ids: string[];
+  citations_json: BriefItem["citations"];
+  uncertainty: string | number;
+  created_at: Date;
+}
+
+interface BriefCandidateRow extends RelevanceEvaluationRow {
+  source_connection_id: string;
+  source_external_id: string;
+  source_type: SourceItem["sourceType"];
+  source_url: string;
+  source_title: string;
+  source_content_text: string;
+  source_author: string | null;
+  source_published_at: Date | null;
+  source_fetched_at: Date;
+  source_content_hash: string;
+  source_metadata_json: Record<string, unknown>;
+  source_created_at: Date;
+  source_updated_at: Date;
+}
+
 function mapUser(row: UserRow): User {
   return {
     id: row.id,
@@ -237,6 +292,53 @@ function mapRelevanceEvaluation(
     retrieval: row.retrieval_json,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function mapBriefItem(row: BriefItemRow): BriefItem {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    briefId: row.brief_id,
+    sourceItemId: row.source_item_id,
+    relevanceEvaluationId: row.relevance_evaluation_id,
+    rank: row.rank,
+    whatHappened: row.what_happened,
+    whyItMatters: row.why_it_matters,
+    impactType: row.impact_type,
+    suggestedAction: row.suggested_action,
+    relatedContextIds: row.related_context_ids,
+    citations: row.citations_json,
+    uncertainty: Number(row.uncertainty),
+    createdAt: row.created_at,
+  };
+}
+
+function mapBrief(row: BriefRow, items: BriefItem[]): Brief {
+  const briefDate =
+    row.brief_date instanceof Date
+      ? [
+          row.brief_date.getFullYear(),
+          String(row.brief_date.getMonth() + 1).padStart(2, "0"),
+          String(row.brief_date.getDate()).padStart(2, "0"),
+        ].join("-")
+      : row.brief_date;
+  return {
+    id: row.id,
+    userId: row.user_id,
+    briefDate,
+    status: row.status,
+    summary: row.summary,
+    generationVersion: row.generation_version,
+    generationModel: row.generation_model,
+    promptVersion: row.prompt_version,
+    inputEvaluationIds: row.input_evaluation_ids,
+    generation: row.generation_json,
+    failureMessage: row.failure_message,
+    deliveredAt: row.delivered_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    items,
   };
 }
 
@@ -1085,6 +1187,300 @@ export class PostgresPilRepository implements PilRepository {
     return row
       ? { sourceItemId: row.id, similarity: Number(row.similarity) }
       : null;
+  }
+
+  async listBriefCandidates(
+    userId: string,
+    briefDate: string,
+    timezone: string,
+    lookbackHours: number,
+    scoringVersion: string,
+    minimumScore: number,
+    limit: number,
+  ): Promise<BriefCandidate[]> {
+    const result = await this.pool.query<BriefCandidateRow>(
+      `
+        WITH candidate_rows AS (
+          SELECT
+            e.*,
+            s.connection_id AS source_connection_id,
+            s.external_id AS source_external_id,
+            s.source_type,
+            s.source_url,
+            s.title AS source_title,
+            s.content_text AS source_content_text,
+            s.author AS source_author,
+            s.published_at AS source_published_at,
+            s.fetched_at AS source_fetched_at,
+            s.content_hash AS source_content_hash,
+            s.metadata_json AS source_metadata_json,
+            s.created_at AS source_created_at,
+            s.updated_at AS source_updated_at,
+            ROW_NUMBER() OVER (
+              PARTITION BY s.content_hash
+              ORDER BY e.score DESC, e.updated_at DESC
+            ) AS duplicate_rank
+          FROM relevance_evaluations e
+          JOIN source_items s
+            ON s.user_id = e.user_id
+           AND s.id = e.source_item_id
+          WHERE e.user_id = $1
+            AND e.scoring_version = $5
+            AND e.score >= $6
+            AND e.user_relevance_score >= 0.45
+            AND e.related_context_ids <> '{}'
+            AND e.judgement_json ->> 'keep' = 'true'
+            AND COALESCE(s.published_at, s.fetched_at)
+                < (($2::DATE + INTERVAL '1 day') AT TIME ZONE $3)
+            AND COALESCE(s.published_at, s.fetched_at)
+                >= (
+                  (($2::DATE + INTERVAL '1 day') AT TIME ZONE $3)
+                  - ($4 * INTERVAL '1 hour')
+                )
+        )
+        SELECT *
+        FROM candidate_rows
+        WHERE duplicate_rank = 1
+        ORDER BY score DESC, source_published_at DESC NULLS LAST
+        LIMIT $7
+      `,
+      [
+        userId,
+        briefDate,
+        timezone,
+        lookbackHours,
+        scoringVersion,
+        minimumScore,
+        limit,
+      ],
+    );
+    return result.rows.map((row) => ({
+      evaluation: mapRelevanceEvaluation(row),
+      sourceItem: mapSourceItem({
+        id: row.source_item_id,
+        user_id: row.user_id,
+        connection_id: row.source_connection_id,
+        external_id: row.source_external_id,
+        source_type: row.source_type,
+        source_url: row.source_url,
+        title: row.source_title,
+        content_text: row.source_content_text,
+        author: row.source_author,
+        published_at: row.source_published_at,
+        fetched_at: row.source_fetched_at,
+        content_hash: row.source_content_hash,
+        metadata_json: row.source_metadata_json,
+        created_at: row.source_created_at,
+        updated_at: row.source_updated_at,
+      }),
+    }));
+  }
+
+  async getBriefByDate(
+    userId: string,
+    briefDate: string,
+  ): Promise<Brief | null> {
+    const result = await this.pool.query<BriefRow>(
+      "SELECT * FROM briefs WHERE user_id = $1 AND brief_date = $2",
+      [userId, briefDate],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    const items = await this.pool.query<BriefItemRow>(
+      `
+        SELECT *
+        FROM brief_items
+        WHERE user_id = $1 AND brief_id = $2
+        ORDER BY rank
+      `,
+      [userId, row.id],
+    );
+    return mapBrief(row, items.rows.map(mapBriefItem));
+  }
+
+  async beginBriefGeneration(
+    userId: string,
+    input: BeginBriefGenerationInput,
+    actor: Actor,
+  ): Promise<{ brief: Brief; created: boolean }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const existing = await client.query<BriefRow>(
+        `
+          SELECT *
+          FROM briefs
+          WHERE user_id = $1 AND brief_date = $2
+          FOR UPDATE
+        `,
+        [userId, input.briefDate],
+      );
+      const existingRow = existing.rows[0];
+      if (existingRow && existingRow.status !== "failed") {
+        await client.query("COMMIT");
+        return { brief: mapBrief(existingRow, []), created: false };
+      }
+
+      const id = existingRow?.id ?? randomUUID();
+      const result = await client.query<BriefRow>(
+        `
+          INSERT INTO briefs (
+            id, user_id, brief_date, status, generation_version,
+            generation_model, prompt_version
+          )
+          VALUES ($1, $2, $3, 'generating', $4, $5, $6)
+          ON CONFLICT (user_id, brief_date) DO UPDATE
+          SET status = 'generating',
+              summary = '',
+              generation_version = EXCLUDED.generation_version,
+              generation_model = EXCLUDED.generation_model,
+              prompt_version = EXCLUDED.prompt_version,
+              input_evaluation_ids = '{}',
+              generation_json = '{}'::JSONB,
+              failure_message = NULL,
+              updated_at = CURRENT_TIMESTAMP
+          RETURNING *
+        `,
+        [
+          id,
+          userId,
+          input.briefDate,
+          input.generationVersion,
+          input.generationModel,
+          input.promptVersion,
+        ],
+      );
+      await insertAudit(client, {
+        userId,
+        actor,
+        action: existingRow ? "update" : "create",
+        resourceType: "brief",
+        resourceId: id,
+        detail: {
+          briefDate: input.briefDate,
+          generationVersion: input.generationVersion,
+        },
+      });
+      await client.query("COMMIT");
+      return {
+        brief: mapBrief(result.rows[0] as BriefRow, []),
+        created: true,
+      };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async completeBrief(
+    userId: string,
+    briefId: string,
+    input: CompleteBriefInput,
+    actor: Actor,
+  ): Promise<Brief> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const updated = await client.query<BriefRow>(
+        `
+          UPDATE briefs
+          SET status = 'ready',
+              summary = $3,
+              input_evaluation_ids = $4,
+              generation_json = $5,
+              failure_message = NULL,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE user_id = $1 AND id = $2 AND status = 'generating'
+          RETURNING *
+        `,
+        [
+          userId,
+          briefId,
+          input.summary,
+          input.inputEvaluationIds,
+          JSON.stringify(input.generation),
+        ],
+      );
+      const briefRow = updated.rows[0];
+      if (!briefRow) {
+        throw new ConflictError("Brief is not in generating state");
+      }
+
+      const items: BriefItem[] = [];
+      for (const item of input.items) {
+        const result = await client.query<BriefItemRow>(
+          `
+            INSERT INTO brief_items (
+              id, user_id, brief_id, source_item_id,
+              relevance_evaluation_id, rank, what_happened,
+              why_it_matters, impact_type, suggested_action,
+              related_context_ids, citations_json, uncertainty
+            )
+            VALUES (
+              $1, $2, $3, $4,
+              $5, $6, $7,
+              $8, $9, $10,
+              $11, $12, $13
+            )
+            RETURNING *
+          `,
+          [
+            randomUUID(),
+            userId,
+            briefId,
+            item.sourceItemId,
+            item.relevanceEvaluationId,
+            item.rank,
+            item.whatHappened,
+            item.whyItMatters,
+            item.impactType,
+            item.suggestedAction,
+            item.relatedContextIds,
+            JSON.stringify(item.citations),
+            item.uncertainty,
+          ],
+        );
+        items.push(mapBriefItem(result.rows[0] as BriefItemRow));
+      }
+      await insertAudit(client, {
+        userId,
+        actor,
+        action: "update",
+        resourceType: "brief",
+        resourceId: briefId,
+        detail: {
+          operation: "complete_generation",
+          itemCount: items.length,
+          inputEvaluationIds: input.inputEvaluationIds,
+        },
+      });
+      await client.query("COMMIT");
+      return mapBrief(briefRow, items);
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async failBrief(
+    userId: string,
+    briefId: string,
+    message: string,
+  ): Promise<void> {
+    await this.pool.query(
+      `
+        UPDATE briefs
+        SET status = 'failed',
+            failure_message = $3,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = $1 AND id = $2 AND status = 'generating'
+      `,
+      [userId, briefId, message.slice(0, 2_000)],
+    );
   }
 
   async upsertRelevanceEvaluation(

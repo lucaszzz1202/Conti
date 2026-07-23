@@ -3,6 +3,7 @@ import { loadConfig } from "./config.js";
 import { createPool } from "./db/pool.js";
 import { PostgresPilRepository } from "./repositories/postgres-pil-repository.js";
 import { OpenAiCompatibleGateway } from "./services/ai-gateway.js";
+import { DailyBriefService } from "./services/brief-service.js";
 import { HttpFeedSource } from "./services/feed-source.js";
 import { HybridRelevanceService } from "./services/relevance-engine.js";
 
@@ -33,10 +34,19 @@ const relevanceService = gateway
       candidateLimit: config.RETRIEVAL_CANDIDATE_LIMIT,
     })
   : undefined;
+const briefService = gateway
+  ? new DailyBriefService({
+      repository,
+      writer: gateway,
+      generationModel: gateway.judgementModel,
+      lookbackHours: config.BRIEF_LOOKBACK_HOURS,
+    })
+  : undefined;
 const app = buildApp({
   repository,
   feedSource,
   ...(relevanceService ? { relevanceService } : {}),
+  ...(briefService ? { briefService } : {}),
   logger: true,
 });
 

@@ -14,6 +14,7 @@ Personal Intelligence Layer 的可运行后端，当前实现 User Context 与 R
 - pgvector + pg_trgm 双路 Context 召回与 RRF 融合
 - 结构化模型判定、原文证据、不确定性和版本化 Relevance Evaluation
 - 基于历史 Source Item 向量近邻的 Novelty 计算
+- 同日幂等、逐条可追溯的 Daily Intelligence Brief
 - PostgreSQL 数据约束与迁移校验
 
 ## 本地启动
@@ -68,6 +69,9 @@ curl http://127.0.0.1:3000/health
 | `GET` | `/v1/users/:userId/source-items` | 查询标准化信息条目 |
 | `POST` | `/v1/users/:userId/relevance-evaluations/run` | 批量执行相关性评估 |
 | `GET` | `/v1/users/:userId/relevance-evaluations` | 查询和筛选评估结果 |
+| `POST` | `/v1/users/:userId/briefs/generate` | 生成指定日期或今日 Brief |
+| `GET` | `/v1/users/:userId/briefs/today` | 查询用户时区内的今日 Brief |
+| `GET` | `/v1/users/:userId/briefs/:briefDate` | 按日期查询 Brief |
 | `GET` | `/v1/users/:userId/audit-events` | 查询审计记录 |
 
 写请求可以通过请求头标记操作者：
@@ -164,6 +168,33 @@ User Relevance 低于 `0.45`、没有关联 Context 或没有可反查证据，�
 - `judgeModel` 与 `promptVersion`
 - `judgement`：分项、理由、证据和不确定性
 - `retrieval`：Embedding 模型/维度、RRF 候选、向量/词面相似度和 Novelty 近邻
+
+## Daily Intelligence Brief
+
+Brief 只从 `hybrid-rrf-judge-v1` 的证据完整结果中选材，默认查看用户本地日期结束前
+72 小时、总分不低于 `0.45` 的候选。流程为：
+
+```text
+Evidence-backed Relevance Evaluations
+→ 内容指纹去重与分数排序
+→ 结构化 Brief Editor（最多 5 条）
+→ 候选 ID 边界校验
+→ 服务端绑定 Source / Context / Evaluation / Citation
+→ ready Brief
+```
+
+每条 Brief Item 固定包含“发生了什么、为什么与你有关、影响判断、建议行动、来源”，
+并保存模型不确定性。来源链接、发布时间和 Context ID 由服务端从已验证数据绑定，
+不接受模型自行生成。相同用户和日期重复调用返回同一份 Brief，不重复调用模型；
+失败记录为 `failed`，可以在修复上游问题后重试。
+
+示例：
+
+```bash
+curl -X POST http://127.0.0.1:3000/v1/users/<user-id>/briefs/generate \
+  -H 'content-type: application/json' \
+  -d '{"briefDate":"2026-07-23","itemLimit":5}'
+```
 
 ## 质量检查
 

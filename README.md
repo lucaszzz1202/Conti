@@ -17,6 +17,7 @@ Sprint 1 已完成 User Context 核心，Sprint 2 已开始真实信息源接入
 - RSS 2.0 / Atom Feed 连接、同步、标准化与去重
 - pgvector + pg_trgm Hybrid Retrieval
 - 结构化模型判定、可反查证据与历史 Novelty
+- 同日幂等、来源可追溯的 Daily Intelligence Brief
 
 后端代码和启动说明位于 [`pil/`](./pil/)。
 
@@ -35,5 +36,5 @@ RSS / Atom Source Connection
 → pgvector / pg_trgm 双路召回与 RRF
 → 结构化 Judge 与证据校验
 → 版本化 Relevance Evaluation
-→ Daily Brief
+→ Daily Brief 选材、生成与持久化
 ```

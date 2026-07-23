@@ -189,7 +189,42 @@ export interface ContextMatch {
   contextType: ContextType;
   summary: string;
   score: number;
-  matchedTerms: string[];
+  vectorSimilarity: number | null;
+  lexicalSimilarity: number | null;
+}
+
+export interface EmbeddingState {
+  id: string;
+  model: string;
+  contentHash: string;
+}
+
+export interface HybridContextCandidate extends ContextMatch {
+  context: ContextItem;
+}
+
+export interface NearestSourceItem {
+  sourceItemId: string;
+  similarity: number;
+}
+
+export interface RelevanceEvidence {
+  contextItemId: string;
+  sourceQuote: string;
+  contextQuote: string;
+  explanation: string;
+}
+
+export interface RelevanceJudgement {
+  keep: boolean;
+  importanceScore: number;
+  userRelevanceScore: number;
+  timeSensitivityScore: number;
+  actionValueScore: number;
+  relatedContextIds: string[];
+  reasons: string[];
+  evidence: RelevanceEvidence[];
+  uncertainty: number;
 }
 
 export interface RelevanceEvaluation {
@@ -204,8 +239,11 @@ export interface RelevanceEvaluation {
   noveltyScore: number;
   relatedContextIds: string[];
   reasons: string[];
-  matchedTerms: Record<string, string[]>;
   scoringVersion: string;
+  judgeModel: string;
+  promptVersion: string;
+  judgement: RelevanceJudgement | Record<string, never>;
+  retrieval: Record<string, unknown>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -220,8 +258,11 @@ export interface UpsertRelevanceEvaluationInput {
   noveltyScore: number;
   relatedContextIds: string[];
   reasons: string[];
-  matchedTerms: Record<string, string[]>;
   scoringVersion: string;
+  judgeModel: string;
+  promptVersion: string;
+  judgement: RelevanceJudgement;
+  retrieval: Record<string, unknown>;
 }
 
 export interface RelevanceEvaluationFilters {

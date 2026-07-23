@@ -11,8 +11,9 @@ Personal Intelligence Layer 的可运行后端，当前实现 User Context 与 R
 - Feed Item 标准化、内容更新与幂等去重
 - ETag 与 Last-Modified 条件请求
 - 私网地址、重定向、超时和响应大小保护
-- 当前有效 Context 的确定性检索
-- 带分项、理由、命中词和版本的 Relevance Evaluation
+- pgvector + pg_trgm 双路 Context 召回与 RRF 融合
+- 结构化模型判定、原文证据、不确定性和版本化 Relevance Evaluation
+- 基于历史 Source Item 向量近邻的 Novelty 计算
 - PostgreSQL 数据约束与迁移校验
 
 ## 本地启动
@@ -29,6 +30,19 @@ npm run dev
 
 服务默认监听 `http://127.0.0.1:3000`，数据库只绑定本机
 `127.0.0.1:5433`。
+
+相关性能力需要配置 OpenAI-compatible 网关。API Key 只放部署环境，不提交 Git：
+
+```text
+AI_GATEWAY_BASE_URL=https://your-gateway.example/v1
+AI_GATEWAY_API_KEY=<secret>
+EMBEDDING_MODEL=text-embedding-v4
+EMBEDDING_DIMENSIONS=1024
+JUDGE_MODEL=gpt-5.4-mini
+```
+
+未配置网关时，Context 生命周期与 RSS API 仍可运行；检索和相关性评估返回
+`503 SERVICE_UNAVAILABLE`，不会回退到伪语义算法。
 
 验证：
 
@@ -106,19 +120,31 @@ curl -X POST \
 解析到保留的 `198.18.0.0/15` 网段，可以显式设置
 `FEED_ALLOW_PROXY_FAKE_IPS=true`；生产环境应保持关闭。
 
-## 相关性评估
+## Hybrid Retrieval 与相关性评估
 
-`heuristic-v1` 只使用已批准、状态为 `active` 且当前处于有效期内的 Context。
-输出包含：
+`hybrid-rrf-judge-v1` 只使用已批准、状态为 `active` 且当前处于有效期内的
+Context。执行链路：
 
-- 总分和 Importance、User Relevance、Time Sensitivity、Action Value、Novelty
-  五个分项
-- `relatedContextIds`
-- 中文判断理由
-- 每条 Context 实际命中的词
-- `scoringVersion`
+```text
+Context / Query Embedding
+→ pgvector cosine top-k
+→ pg_trgm lexical top-k
+→ Reciprocal Rank Fusion（k=60）
+→ 小候选集进入结构化 Judge
+→ 证据边界校验与确定性总分
+→ 评估、检索元数据和版本落库
+```
 
-第一版权重如下：
+Embedding 按 `model + content hash` 缓存，Context 内容未变化时不会重复生成。
+Judge 返回五个业务分项中的四个、关联 Context、判断理由、来源与 Context 原文引用
+以及 `uncertainty`。服务会拒绝候选集以外的 Context ID，也会删除无法在输入原文中
+反查的引用；缺少有效关联或证据时总分强制为 `0`。
+
+Novelty 不由模型猜测。服务使用 Source Item 的历史向量近邻计算
+`1 - nearestPriorSimilarity`。首次历史回填按发布时间从旧到新执行，确保较新的条目
+可以和已入库的历史条目比较。
+
+基础权重如下：
 
 ```text
 Score =
@@ -129,9 +155,15 @@ Score =
   + Novelty × 0.05
 ```
 
-如果 User Relevance 低于 `0.15`，总分强制为 `0`，避免只命中平台名称等通用词
-就进入候选集。同一 Source Item 使用相同评分版本重复运行时更新原评估，不产生
-重复记录。
+随后按 `1 - uncertainty × 0.25` 折减。如果 Judge 判定 `keep=false`、
+User Relevance 低于 `0.45`、没有关联 Context 或没有可反查证据，总分强制为 `0`。
+同一 Source Item 使用相同评分版本重复运行时更新原评估，不产生重复记录。
+
+每条结果同时记录：
+
+- `judgeModel` 与 `promptVersion`
+- `judgement`：分项、理由、证据和不确定性
+- `retrieval`：Embedding 模型/维度、RRF 候选、向量/词面相似度和 Novelty 近邻
 
 ## 质量检查
 
@@ -144,3 +176,13 @@ npm run build
 测试包含 API 生命周期、用户数据隔离、时间范围校验、RSS/Atom 解析、重复同步、
 私网地址保护、Context 有效期、相关性评分与幂等重算，以及真实 PostgreSQL
 语法兼容的数据迁移测试。
+
+配置网关环境变量后，可显式运行真实模型质量门槛：
+
+```bash
+npm run test:live-relevance
+```
+
+当前小型基准包含应保留的 Copilot/PIL 案例、同品牌但无具体关系的 GHES 噪声和
+完全无关信息；门槛为 Precision ≥ 0.90、Recall ≥ 0.75、正确 Context Recall ≥
+0.75。该基准是回归门槛，不替代后续基于真实用户反馈扩充的数据集。

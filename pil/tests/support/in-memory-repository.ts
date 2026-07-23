@@ -15,6 +15,9 @@ import type {
   CreateContextItemInput,
   CreateSourceConnectionInput,
   CreateUserInput,
+  EmbeddingState,
+  HybridContextCandidate,
+  NearestSourceItem,
   RelevanceEvaluation,
   RelevanceEvaluationFilters,
   SourceConnection,
@@ -32,6 +35,32 @@ function clone<T>(value: T): T {
   return structuredClone(value);
 }
 
+function cosine(left: number[], right: number[]): number {
+  if (left.length !== right.length || left.length === 0) return 0;
+  let dot = 0;
+  let leftMagnitude = 0;
+  let rightMagnitude = 0;
+  for (let index = 0; index < left.length; index++) {
+    const leftValue = left[index] ?? 0;
+    const rightValue = right[index] ?? 0;
+    dot += leftValue * rightValue;
+    leftMagnitude += leftValue * leftValue;
+    rightMagnitude += rightValue * rightValue;
+  }
+  if (leftMagnitude === 0 || rightMagnitude === 0) return 0;
+  return dot / Math.sqrt(leftMagnitude * rightMagnitude);
+}
+
+function normalizedTerms(value: string): Set<string> {
+  return new Set(
+    value
+      .normalize("NFKC")
+      .toLowerCase()
+      .split(/[^\p{Letter}\p{Number}]+/u)
+      .filter((term) => term.length > 1),
+  );
+}
+
 function statusForApproval(approvalStatus: ApprovalStatus): ContextStatus {
   return approvalStatus === "approved" ? "active" : "pending";
 }
@@ -41,6 +70,14 @@ export class InMemoryPilRepository implements PilRepository {
   private readonly contextItems = new Map<string, ContextItem>();
   private readonly sourceConnections = new Map<string, SourceConnection>();
   private readonly sourceItems = new Map<string, SourceItem>();
+  private readonly contextEmbeddings = new Map<
+    string,
+    { embedding: number[]; model: string; contentHash: string }
+  >();
+  private readonly sourceEmbeddings = new Map<
+    string,
+    { embedding: number[]; model: string; contentHash: string }
+  >();
   private readonly relevanceEvaluations = new Map<
     string,
     RelevanceEvaluation
@@ -435,6 +472,144 @@ export class InMemoryPilRepository implements PilRepository {
     return item?.userId === userId ? clone(item) : null;
   }
 
+  async listContextEmbeddingStates(
+    userId: string,
+    contextItemIds: string[],
+  ): Promise<EmbeddingState[]> {
+    return contextItemIds.flatMap((id) => {
+      const context = this.contextItems.get(id);
+      const state = this.contextEmbeddings.get(id);
+      return context?.userId === userId && state
+        ? [{ id, model: state.model, contentHash: state.contentHash }]
+        : [];
+    });
+  }
+
+  async saveContextEmbedding(
+    userId: string,
+    contextItemId: string,
+    embedding: number[],
+    model: string,
+    contentHash: string,
+  ): Promise<void> {
+    const context = this.contextItems.get(contextItemId);
+    if (context?.userId !== userId) {
+      throw new NotFoundError("Context item not found");
+    }
+    this.contextEmbeddings.set(contextItemId, {
+      embedding: [...embedding],
+      model,
+      contentHash,
+    });
+  }
+
+  async saveSourceItemEmbedding(
+    userId: string,
+    sourceItemId: string,
+    embedding: number[],
+    model: string,
+    contentHash: string,
+  ): Promise<void> {
+    const item = this.sourceItems.get(sourceItemId);
+    if (item?.userId !== userId) {
+      throw new NotFoundError("Source item not found");
+    }
+    this.sourceEmbeddings.set(sourceItemId, {
+      embedding: [...embedding],
+      model,
+      contentHash,
+    });
+  }
+
+  async searchContextCandidates(
+    userId: string,
+    queryText: string,
+    queryEmbedding: number[],
+    limit: number,
+  ): Promise<HybridContextCandidate[]> {
+    const now = new Date();
+    const queryTerms = normalizedTerms(queryText);
+    return [...this.contextItems.values()]
+      .filter(
+        (item) =>
+          item.userId === userId &&
+          item.status === "active" &&
+          item.approvalStatus === "approved" &&
+          item.effectiveFrom <= now &&
+          (!item.effectiveTo || item.effectiveTo > now),
+      )
+      .map((context) => {
+        const state = this.contextEmbeddings.get(context.id);
+        const vectorSimilarity = state
+          ? cosine(queryEmbedding, state.embedding)
+          : null;
+        const candidateTerms = normalizedTerms(
+          `${context.key} ${context.summary}`,
+        );
+        const overlap = [...queryTerms].filter((term) =>
+          candidateTerms.has(term),
+        ).length;
+        const lexicalSimilarity =
+          overlap === 0
+            ? null
+            : overlap / Math.max(queryTerms.size, candidateTerms.size, 1);
+        const score =
+          (vectorSimilarity === null ? 0 : Math.max(0, vectorSimilarity)) +
+          (lexicalSimilarity ?? 0);
+        return {
+          context,
+          contextItemId: context.id,
+          contextType: context.contextType,
+          summary: context.summary,
+          score,
+          vectorSimilarity,
+          lexicalSimilarity,
+        };
+      })
+      .filter(
+        (candidate) =>
+          candidate.vectorSimilarity !== null ||
+          candidate.lexicalSimilarity !== null,
+      )
+      .sort(
+        (left, right) =>
+          right.score - left.score ||
+          left.contextItemId.localeCompare(right.contextItemId),
+      )
+      .slice(0, limit)
+      .map(clone);
+  }
+
+  async findNearestPriorSourceItem(
+    userId: string,
+    sourceItem: SourceItem,
+    queryEmbedding: number[],
+  ): Promise<NearestSourceItem | null> {
+    const sourceTime =
+      sourceItem.publishedAt?.getTime() ?? sourceItem.fetchedAt.getTime();
+    const candidates = [...this.sourceItems.values()]
+      .filter(
+        (item) =>
+          item.userId === userId &&
+          item.id !== sourceItem.id &&
+          (item.publishedAt?.getTime() ?? item.fetchedAt.getTime()) <
+            sourceTime,
+      )
+      .flatMap((item) => {
+        const state = this.sourceEmbeddings.get(item.id);
+        return state
+          ? [
+              {
+                sourceItemId: item.id,
+                similarity: cosine(queryEmbedding, state.embedding),
+              },
+            ]
+          : [];
+      })
+      .sort((left, right) => right.similarity - left.similarity);
+    return candidates[0] ? clone(candidates[0]) : null;
+  }
+
   async upsertRelevanceEvaluation(
     userId: string,
     input: UpsertRelevanceEvaluationInput,
@@ -459,8 +634,11 @@ export class InMemoryPilRepository implements PilRepository {
       noveltyScore: input.noveltyScore,
       relatedContextIds: clone(input.relatedContextIds),
       reasons: clone(input.reasons),
-      matchedTerms: clone(input.matchedTerms),
       scoringVersion: input.scoringVersion,
+      judgeModel: input.judgeModel,
+      promptVersion: input.promptVersion,
+      judgement: clone(input.judgement),
+      retrieval: clone(input.retrieval),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };

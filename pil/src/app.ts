@@ -20,9 +20,7 @@ import {
 import type { PilRepository } from "./repositories/pil-repository.js";
 import type { FeedSource } from "./services/feed-source.js";
 import {
-  evaluateSourceItem,
-  rankRelevantContexts,
-  RELEVANCE_SCORING_VERSION,
+  type RelevanceService,
 } from "./services/relevance-engine.js";
 
 const uuidSchema = z.string().uuid();
@@ -123,12 +121,22 @@ async function assertUserExists(
 export interface BuildAppOptions {
   repository: PilRepository;
   feedSource?: FeedSource;
+  relevanceService?: RelevanceService;
   logger?: boolean;
 }
 
 export function buildApp(options: BuildAppOptions): FastifyInstance {
   const app = Fastify({ logger: options.logger ?? false });
   const { repository } = options;
+
+  const requireRelevanceService = (): RelevanceService => {
+    if (!options.relevanceService) {
+      throw new ServiceUnavailableError(
+        "Relevance service is not configured",
+      );
+    }
+    return options.relevanceService;
+  };
 
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof z.ZodError) {
@@ -265,9 +273,12 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       approvalStatus: "approved",
     });
     return {
-      data: rankRelevantContexts(query.q, contexts, {
-        limit: query.limit,
-      }),
+      data: await requireRelevanceService().retrieveContexts(
+        userId,
+        query.q,
+        contexts,
+        query.limit,
+      ),
     };
   });
 
@@ -518,11 +529,23 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       });
       const now = new Date();
       const evaluations = [];
-      for (const sourceItem of sourceItems) {
+      const relevanceService = requireRelevanceService();
+      const chronologicalSourceItems = [...sourceItems].sort(
+        (left, right) =>
+          (left.publishedAt?.getTime() ?? left.fetchedAt.getTime()) -
+            (right.publishedAt?.getTime() ?? right.fetchedAt.getTime()) ||
+          left.id.localeCompare(right.id),
+      );
+      for (const sourceItem of chronologicalSourceItems) {
         evaluations.push(
           await repository.upsertRelevanceEvaluation(
             userId,
-            evaluateSourceItem(sourceItem, contexts, now),
+            await relevanceService.evaluateSourceItem(
+              userId,
+              sourceItem,
+              contexts,
+              now,
+            ),
             getActor(request),
           ),
         );
@@ -532,7 +555,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         data: {
           evaluated: evaluations.length,
           contextCount: contexts.length,
-          scoringVersion: RELEVANCE_SCORING_VERSION,
+          scoringVersion: relevanceService.scoringVersion,
           evaluations,
         },
       };

@@ -2,7 +2,9 @@ import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createPool } from "./db/pool.js";
 import { PostgresPilRepository } from "./repositories/postgres-pil-repository.js";
+import { OpenAiCompatibleGateway } from "./services/ai-gateway.js";
 import { HttpFeedSource } from "./services/feed-source.js";
+import { HybridRelevanceService } from "./services/relevance-engine.js";
 
 const config = loadConfig();
 const pool = createPool(config.DATABASE_URL);
@@ -11,7 +13,32 @@ const feedSource = new HttpFeedSource({
   timeoutMs: config.FEED_FETCH_TIMEOUT_MS,
   allowProxyFakeIps: config.FEED_ALLOW_PROXY_FAKE_IPS,
 });
-const app = buildApp({ repository, feedSource, logger: true });
+const gateway =
+  config.AI_GATEWAY_BASE_URL && config.AI_GATEWAY_API_KEY
+    ? new OpenAiCompatibleGateway({
+        baseUrl: config.AI_GATEWAY_BASE_URL,
+        apiKey: config.AI_GATEWAY_API_KEY,
+        embeddingModel: config.EMBEDDING_MODEL,
+        embeddingDimensions: config.EMBEDDING_DIMENSIONS,
+        judgeModel: config.JUDGE_MODEL,
+        timeoutMs: config.AI_GATEWAY_TIMEOUT_MS,
+      })
+    : undefined;
+const relevanceService = gateway
+  ? new HybridRelevanceService({
+      repository,
+      embeddingProvider: gateway,
+      judge: gateway,
+      judgeModel: gateway.judgementModel,
+      candidateLimit: config.RETRIEVAL_CANDIDATE_LIMIT,
+    })
+  : undefined;
+const app = buildApp({
+  repository,
+  feedSource,
+  ...(relevanceService ? { relevanceService } : {}),
+  logger: true,
+});
 
 const shutdown = async (signal: string): Promise<void> => {
   app.log.info({ signal }, "Shutting down");

@@ -7,6 +7,9 @@ import type {
   CreateContextItemInput,
   CreateSourceConnectionInput,
   CreateUserInput,
+  EmbeddingState,
+  HybridContextCandidate,
+  NearestSourceItem,
   RelevanceEvaluation,
   RelevanceEvaluationFilters,
   SourceConnection,
@@ -91,6 +94,40 @@ export interface PilRepository {
   ): Promise<SourceItem[]>;
 
   getSourceItem(userId: string, sourceItemId: string): Promise<SourceItem | null>;
+
+  listContextEmbeddingStates(
+    userId: string,
+    contextItemIds: string[],
+  ): Promise<EmbeddingState[]>;
+
+  saveContextEmbedding(
+    userId: string,
+    contextItemId: string,
+    embedding: number[],
+    model: string,
+    contentHash: string,
+  ): Promise<void>;
+
+  saveSourceItemEmbedding(
+    userId: string,
+    sourceItemId: string,
+    embedding: number[],
+    model: string,
+    contentHash: string,
+  ): Promise<void>;
+
+  searchContextCandidates(
+    userId: string,
+    queryText: string,
+    queryEmbedding: number[],
+    limit: number,
+  ): Promise<HybridContextCandidate[]>;
+
+  findNearestPriorSourceItem(
+    userId: string,
+    sourceItem: SourceItem,
+    queryEmbedding: number[],
+  ): Promise<NearestSourceItem | null>;
 
   upsertRelevanceEvaluation(
     userId: string,

@@ -1,124 +1,44 @@
+import { createHash } from "node:crypto";
 import type {
   ContextItem,
   ContextMatch,
-  ContextType,
+  HybridContextCandidate,
+  RelevanceJudgement,
   SourceItem,
   UpsertRelevanceEvaluationInput,
 } from "../domain/types.js";
+import type { PilRepository } from "../repositories/pil-repository.js";
+import type {
+  EmbeddingProvider,
+  RelevanceJudge,
+} from "./ai-gateway.js";
 
-export const RELEVANCE_SCORING_VERSION = "heuristic-v1";
-const MINIMUM_USER_RELEVANCE = 0.15;
-
-const ENGLISH_STOP_WORDS = new Set([
-  "about",
-  "after",
-  "also",
-  "and",
-  "are",
-  "been",
-  "being",
-  "current",
-  "for",
-  "from",
-  "have",
-  "into",
-  "name",
-  "new",
-  "now",
-  "status",
-  "that",
-  "the",
-  "their",
-  "this",
-  "through",
-  "user",
-  "using",
-  "with",
-]);
-
-const CHINESE_STOP_WORDS = new Set([
-  "一个",
-  "使用",
-  "当前",
-  "正在",
-  "用户",
-  "相关",
-  "进行",
-  "项目",
-]);
-
-const CONTEXT_TYPE_WEIGHTS: Record<ContextType, number> = {
-  identity: 0.55,
-  goal: 1,
-  project: 1,
-  interest: 0.78,
-  preference: 0.72,
-  constraint: 0.9,
-  decision: 0.85,
-  state: 0.82,
-};
-
-const IMPORTANCE_TERMS = new Set([
-  "breaking",
-  "critical",
-  "deprecat",
-  "launch",
-  "major",
-  "release",
-  "security",
-  "重大",
-  "发布",
-  "弃用",
-  "漏洞",
-  "安全",
-]);
-
-const ACTION_TERMS = new Set([
-  "action",
-  "available",
-  "beta",
-  "deadline",
-  "migrat",
-  "preview",
-  "security",
-  "test",
-  "try",
-  "upgrade",
-  "可用",
-  "升级",
-  "尝试",
-  "测试",
-  "迁移",
-]);
+export const RELEVANCE_SCORING_VERSION = "hybrid-rrf-judge-v1";
+export const RELEVANCE_PROMPT_VERSION = "relevance-judge-v1";
+const MINIMUM_USER_RELEVANCE = 0.45;
 
 function roundScore(value: number): number {
   return Math.round(Math.max(0, Math.min(1, value)) * 10_000) / 10_000;
 }
 
-function tokenize(value: string): Set<string> {
-  const normalized = value.normalize("NFKC").toLowerCase();
-  const tokens = new Set<string>();
-  const latinTokens = normalized.match(/[a-z0-9][a-z0-9.+#_-]*/g) ?? [];
-  for (const rawToken of latinTokens) {
-    const token = rawToken.replace(/^[-_.]+|[-_.]+$/g, "");
-    if (token.length >= 2 && !ENGLISH_STOP_WORDS.has(token)) {
-      tokens.add(token);
-    }
-  }
-
-  const chineseRuns = normalized.match(/\p{Script=Han}+/gu) ?? [];
-  for (const run of chineseRuns) {
-    if (run.length <= 8 && !CHINESE_STOP_WORDS.has(run)) tokens.add(run);
-    for (let index = 0; index < run.length - 1; index++) {
-      const bigram = run.slice(index, index + 2);
-      if (!CHINESE_STOP_WORDS.has(bigram)) tokens.add(bigram);
-    }
-  }
-  return new Set([...tokens].slice(0, 120));
+function contentHash(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
 }
 
 function contextText(context: ContextItem): string {
-  return `${context.key}\n${context.summary}\n${JSON.stringify(context.value)}`;
+  return [
+    `type: ${context.contextType}`,
+    `key: ${context.key}`,
+    `summary: ${context.summary}`,
+    `value: ${JSON.stringify(context.value)}`,
+  ].join("\n");
+}
+
+function sourceText(item: SourceItem): string {
+  return [
+    `title: ${item.title}`,
+    `content: ${item.contentText.slice(0, 12_000)}`,
+  ].join("\n");
 }
 
 function isEffectiveContext(context: ContextItem, now: Date): boolean {
@@ -130,178 +50,337 @@ function isEffectiveContext(context: ContextItem, now: Date): boolean {
   );
 }
 
-function intersect(left: Set<string>, right: Set<string>): string[] {
-  return [...left].filter((token) => right.has(token)).sort();
+export interface RelevanceService {
+  readonly scoringVersion: string;
+  retrieveContexts(
+    userId: string,
+    query: string,
+    contexts: ContextItem[],
+    limit: number,
+    now?: Date,
+  ): Promise<ContextMatch[]>;
+  evaluateSourceItem(
+    userId: string,
+    item: SourceItem,
+    contexts: ContextItem[],
+    now?: Date,
+  ): Promise<UpsertRelevanceEvaluationInput>;
 }
 
-function contextTypeLabel(contextType: ContextType): string {
-  const labels: Record<ContextType, string> = {
-    identity: "身份",
-    goal: "目标",
-    project: "项目",
-    interest: "兴趣",
-    preference: "偏好",
-    constraint: "约束",
-    decision: "决策",
-    state: "近期状态",
-  };
-  return labels[contextType];
+export interface HybridRelevanceServiceOptions {
+  repository: PilRepository;
+  embeddingProvider: EmbeddingProvider;
+  judge: RelevanceJudge;
+  judgeModel: string;
+  candidateLimit?: number;
 }
 
-export function rankRelevantContexts(
-  query: string,
-  contexts: ContextItem[],
-  options: { now?: Date; limit?: number } = {},
-): ContextMatch[] {
-  const now = options.now ?? new Date();
-  const limit = options.limit ?? 10;
-  const queryTokens = tokenize(query);
-  if (queryTokens.size === 0) return [];
+export class HybridRelevanceService implements RelevanceService {
+  readonly scoringVersion = RELEVANCE_SCORING_VERSION;
+  private readonly repository: PilRepository;
+  private readonly embeddingProvider: EmbeddingProvider;
+  private readonly judge: RelevanceJudge;
+  private readonly judgeModel: string;
+  private readonly candidateLimit: number;
 
-  return contexts
-    .filter((context) => isEffectiveContext(context, now))
-    .map((context): ContextMatch | null => {
-      const candidateTokens = tokenize(contextText(context));
-      const matchedTerms = intersect(queryTokens, candidateTokens);
-      if (matchedTerms.length === 0) return null;
-      const contextCoverage =
-        matchedTerms.length / Math.max(2, Math.min(candidateTokens.size, 8));
-      const queryCoverage =
-        matchedTerms.length / Math.max(2, Math.min(queryTokens.size, 12));
-      const score = roundScore(
-        (contextCoverage * 0.6 + queryCoverage * 0.4) *
-          CONTEXT_TYPE_WEIGHTS[context.contextType] *
-          context.confidence,
-      );
-      return {
-        contextItemId: context.id,
-        contextType: context.contextType,
-        summary: context.summary,
-        score,
-        matchedTerms: matchedTerms.slice(0, 12),
-      };
-    })
-    .filter((match): match is ContextMatch => match !== null)
-    .sort(
-      (left, right) =>
-        right.score - left.score ||
-        left.contextItemId.localeCompare(right.contextItemId),
-    )
-    .slice(0, limit);
-}
-
-function containsTerm(tokens: Set<string>, terms: Set<string>): number {
-  let count = 0;
-  for (const token of tokens) {
-    if ([...terms].some((term) => token.includes(term))) count++;
+  constructor(options: HybridRelevanceServiceOptions) {
+    this.repository = options.repository;
+    this.embeddingProvider = options.embeddingProvider;
+    this.judge = options.judge;
+    this.judgeModel = options.judgeModel;
+    this.candidateLimit = options.candidateLimit ?? 12;
   }
-  return count;
-}
 
-function importanceScore(item: SourceItem): number {
-  const titleTokens = tokenize(item.title);
-  const bodyTokens = tokenize(item.contentText);
-  const titleSignals = containsTerm(titleTokens, IMPORTANCE_TERMS);
-  const bodySignals = containsTerm(bodyTokens, IMPORTANCE_TERMS);
-  return roundScore(
-    0.35 +
-      Math.min(0.35, titleSignals * 0.18) +
-      Math.min(0.2, bodySignals * 0.08) +
-      (item.contentText.length >= 500 ? 0.1 : 0),
-  );
-}
-
-function timeSensitivityScore(item: SourceItem, now: Date): number {
-  if (!item.publishedAt) return 0.2;
-  const ageHours = Math.max(
-    0,
-    (now.getTime() - item.publishedAt.getTime()) / 3_600_000,
-  );
-  if (ageHours <= 24) return 1;
-  if (ageHours <= 72) return 0.85;
-  if (ageHours <= 168) return 0.65;
-  if (ageHours <= 720) return 0.35;
-  if (ageHours <= 2_160) return 0.15;
-  return 0.05;
-}
-
-function actionValueScore(item: SourceItem): number {
-  const tokens = tokenize(`${item.title}\n${item.contentText}`);
-  const signals = containsTerm(tokens, ACTION_TERMS);
-  return roundScore(0.25 + Math.min(0.7, signals * 0.14));
-}
-
-export function evaluateSourceItem(
-  item: SourceItem,
-  contexts: ContextItem[],
-  now = new Date(),
-): UpsertRelevanceEvaluationInput {
-  const contextMatches = rankRelevantContexts(
-    `${item.title}\n${item.contentText}`,
-    contexts,
-    { now, limit: 5 },
-  );
-  const titleTokens = tokenize(item.title);
-  const boostedMatches = contextMatches
-    .map((match) => {
-      const titleMatches = match.matchedTerms.filter((term) =>
-        titleTokens.has(term),
-      ).length;
-      return {
-        ...match,
-        score: roundScore(
-          match.score + Math.min(0.2, titleMatches * 0.06),
-        ),
-      };
-    })
-    .sort((left, right) => right.score - left.score);
-
-  const strongestMatch = boostedMatches[0]?.score ?? 0;
-  const secondaryEvidence = boostedMatches
-    .slice(1)
-    .reduce((sum, match) => sum + match.score * 0.08, 0);
-  const userRelevance = roundScore(
-    Math.min(1, strongestMatch + Math.min(0.2, secondaryEvidence)),
-  );
-  const importance = importanceScore(item);
-  const timeSensitivity = timeSensitivityScore(item, now);
-  const actionValue = actionValueScore(item);
-  const novelty = 1;
-  const weightedScore =
-    importance * 0.1 +
-    userRelevance * 0.65 +
-    timeSensitivity * 0.1 +
-    actionValue * 0.1 +
-    novelty * 0.05;
-  const score =
-    userRelevance < MINIMUM_USER_RELEVANCE
-      ? 0
-      : roundScore(weightedScore);
-
-  const reasons =
-    boostedMatches.length === 0
-      ? ["未发现与当前已确认 Context 的明确关键词关联"]
-      : boostedMatches.slice(0, 3).map(
-          (match) =>
-            `与${contextTypeLabel(match.contextType)}「${match.summary}」匹配：${match.matchedTerms.slice(0, 5).join("、")}`,
-        );
-
-  return {
-    sourceItemId: item.id,
-    score,
-    importanceScore: importance,
-    userRelevanceScore: userRelevance,
-    timeSensitivityScore: timeSensitivity,
-    actionValueScore: actionValue,
-    noveltyScore: novelty,
-    relatedContextIds: boostedMatches.map((match) => match.contextItemId),
-    reasons,
-    matchedTerms: Object.fromEntries(
-      boostedMatches.map((match) => [
-        match.contextItemId,
-        match.matchedTerms,
+  private async ensureContextEmbeddings(
+    userId: string,
+    contexts: ContextItem[],
+  ): Promise<void> {
+    const records = contexts.map((context) => {
+      const text = contextText(context);
+      return { context, text, hash: contentHash(text) };
+    });
+    const states = await this.repository.listContextEmbeddingStates(
+      userId,
+      records.map((record) => record.context.id),
+    );
+    const current = new Map(
+      states.map((state) => [
+        state.id,
+        `${state.model}:${state.contentHash}`,
       ]),
+    );
+    const missing = records.filter(
+      (record) =>
+        current.get(record.context.id) !==
+        `${this.embeddingProvider.model}:${record.hash}`,
+    );
+    if (missing.length === 0) return;
+
+    const embeddings = await this.embeddingProvider.embed(
+      missing.map((record) => record.text),
+    );
+    await Promise.all(
+      missing.map((record, index) =>
+        this.repository.saveContextEmbedding(
+          userId,
+          record.context.id,
+          embeddings[index] ?? [],
+          this.embeddingProvider.model,
+          record.hash,
+        ),
+      ),
+    );
+  }
+
+  private async candidates(
+    userId: string,
+    query: string,
+    contexts: ContextItem[],
+    limit: number,
+    now: Date,
+  ): Promise<{
+    embedding: number[];
+    candidates: HybridContextCandidate[];
+  }> {
+    const effectiveContexts = contexts.filter((context) =>
+      isEffectiveContext(context, now),
+    );
+    if (effectiveContexts.length === 0) {
+      return { embedding: [], candidates: [] };
+    }
+    await this.ensureContextEmbeddings(userId, effectiveContexts);
+    const [embedding] = await this.embeddingProvider.embed([query]);
+    if (!embedding) return { embedding: [], candidates: [] };
+    return {
+      embedding,
+      candidates: await this.repository.searchContextCandidates(
+        userId,
+        query,
+        embedding,
+        limit,
+      ),
+    };
+  }
+
+  async retrieveContexts(
+    userId: string,
+    query: string,
+    contexts: ContextItem[],
+    limit: number,
+    now = new Date(),
+  ): Promise<ContextMatch[]> {
+    const result = await this.candidates(
+      userId,
+      query,
+      contexts,
+      limit,
+      now,
+    );
+    return result.candidates.map(
+      ({ context: _context, ...candidate }) => candidate,
+    );
+  }
+
+  async evaluateSourceItem(
+    userId: string,
+    item: SourceItem,
+    contexts: ContextItem[],
+    now = new Date(),
+  ): Promise<UpsertRelevanceEvaluationInput> {
+    const text = sourceText(item);
+    const result = await this.candidates(
+      userId,
+      text,
+      contexts,
+      this.candidateLimit,
+      now,
+    );
+    if (result.embedding.length === 0 || result.candidates.length === 0) {
+      return this.droppedEvaluation(item, result.candidates);
+    }
+
+    await this.repository.saveSourceItemEmbedding(
+      userId,
+      item.id,
+      result.embedding,
+      this.embeddingProvider.model,
+      contentHash(text),
+    );
+    const nearest = await this.repository.findNearestPriorSourceItem(
+      userId,
+      item,
+      result.embedding,
+    );
+    const noveltyScore = roundScore(
+      nearest ? 1 - Math.max(0, nearest.similarity) : 1,
+    );
+    const rawJudgement = await this.judge.judge({
+      sourceItem: item,
+      candidates: result.candidates,
+      noveltyScore,
+      nearestPriorSimilarity: nearest?.similarity ?? null,
+      now,
+    });
+    const judgement = sanitizeJudgement(
+      rawJudgement,
+      result.candidates,
+      item,
+    );
+    const score = finalScore(judgement, noveltyScore);
+
+    return {
+      sourceItemId: item.id,
+      score,
+      importanceScore: judgement.importanceScore,
+      userRelevanceScore: judgement.userRelevanceScore,
+      timeSensitivityScore: judgement.timeSensitivityScore,
+      actionValueScore: judgement.actionValueScore,
+      noveltyScore,
+      relatedContextIds: judgement.relatedContextIds,
+      reasons: judgement.reasons,
+      scoringVersion: this.scoringVersion,
+      judgeModel: this.judgeModel,
+      promptVersion: RELEVANCE_PROMPT_VERSION,
+      judgement,
+      retrieval: {
+        embeddingModel: this.embeddingProvider.model,
+        embeddingDimensions: this.embeddingProvider.dimensions,
+        fusion: "rrf-k60",
+        candidates: result.candidates.map((candidate) => ({
+          contextItemId: candidate.contextItemId,
+          rrfScore: roundScore(candidate.score),
+          vectorSimilarity:
+            candidate.vectorSimilarity === null
+              ? null
+              : roundScore(candidate.vectorSimilarity),
+          lexicalSimilarity:
+            candidate.lexicalSimilarity === null
+              ? null
+              : roundScore(candidate.lexicalSimilarity),
+        })),
+        novelty: {
+          nearestPriorSourceItemId: nearest?.sourceItemId ?? null,
+          nearestPriorSimilarity:
+            nearest === null ? null : roundScore(nearest.similarity),
+        },
+      },
+    };
+  }
+
+  private droppedEvaluation(
+    item: SourceItem,
+    candidates: HybridContextCandidate[],
+  ): UpsertRelevanceEvaluationInput {
+    const judgement: RelevanceJudgement = {
+      keep: false,
+      importanceScore: 0,
+      userRelevanceScore: 0,
+      timeSensitivityScore: 0,
+      actionValueScore: 0,
+      relatedContextIds: [],
+      reasons: ["没有召回到可由当前已确认 Context 支持的候选关系"],
+      evidence: [],
+      uncertainty: 0,
+    };
+    return {
+      sourceItemId: item.id,
+      score: 0,
+      importanceScore: 0,
+      userRelevanceScore: 0,
+      timeSensitivityScore: 0,
+      actionValueScore: 0,
+      noveltyScore: 1,
+      relatedContextIds: [],
+      reasons: judgement.reasons,
+      scoringVersion: this.scoringVersion,
+      judgeModel: this.judgeModel,
+      promptVersion: RELEVANCE_PROMPT_VERSION,
+      judgement,
+      retrieval: {
+        embeddingModel: this.embeddingProvider.model,
+        embeddingDimensions: this.embeddingProvider.dimensions,
+        fusion: "rrf-k60",
+        candidates: candidates.map((candidate) => ({
+          contextItemId: candidate.contextItemId,
+          rrfScore: roundScore(candidate.score),
+        })),
+        novelty: { status: "not-computed-no-context-candidate" },
+      },
+    };
+  }
+}
+
+export function sanitizeJudgement(
+  judgement: RelevanceJudgement,
+  candidates: HybridContextCandidate[],
+  sourceItem: SourceItem,
+): RelevanceJudgement {
+  const allowedIds = new Set(
+    candidates.map((candidate) => candidate.contextItemId),
+  );
+  const requestedContextIds = [
+    ...new Set(
+      judgement.relatedContextIds.filter((contextId) =>
+        allowedIds.has(contextId),
+      ),
     ),
-    scoringVersion: RELEVANCE_SCORING_VERSION,
+  ];
+  const contextsById = new Map(
+    candidates.map((candidate) => [
+      candidate.contextItemId,
+      contextText(candidate.context),
+    ]),
+  );
+  const normalizeQuote = (value: string): string =>
+    value.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+  const sourceDocument = normalizeQuote(
+    `${sourceItem.title}\n${sourceItem.contentText}`,
+  );
+  const evidence = judgement.evidence.filter((entry) => {
+    const contextDocument = contextsById.get(entry.contextItemId);
+    return (
+      contextDocument !== undefined &&
+      requestedContextIds.includes(entry.contextItemId) &&
+      sourceDocument.includes(normalizeQuote(entry.sourceQuote)) &&
+      normalizeQuote(contextDocument).includes(
+        normalizeQuote(entry.contextQuote),
+      )
+    );
+  });
+  const evidenceContextIds = new Set(
+    evidence.map((entry) => entry.contextItemId),
+  );
+  const relatedContextIds = requestedContextIds.filter((contextId) =>
+    evidenceContextIds.has(contextId),
+  );
+  const keep =
+    judgement.keep && relatedContextIds.length > 0 && evidence.length > 0;
+  return {
+    ...judgement,
+    keep,
+    relatedContextIds,
+    evidence,
+    uncertainty: roundScore(judgement.uncertainty),
   };
+}
+
+export function finalScore(
+  judgement: RelevanceJudgement,
+  noveltyScore: number,
+): number {
+  if (
+    !judgement.keep ||
+    judgement.userRelevanceScore < MINIMUM_USER_RELEVANCE ||
+    judgement.relatedContextIds.length === 0 ||
+    judgement.evidence.length === 0
+  ) {
+    return 0;
+  }
+  const weighted =
+    judgement.importanceScore * 0.1 +
+    judgement.userRelevanceScore * 0.65 +
+    judgement.timeSensitivityScore * 0.1 +
+    judgement.actionValueScore * 0.1 +
+    noveltyScore * 0.05;
+  return roundScore(weighted * (1 - judgement.uncertainty * 0.25));
 }

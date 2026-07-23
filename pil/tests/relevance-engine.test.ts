@@ -1,166 +1,271 @@
 import { describe, expect, it } from "vitest";
-import type { ContextItem, SourceItem } from "../src/domain/types.js";
+import type {
+  Actor,
+  ContextItem,
+  HybridContextCandidate,
+  RelevanceJudgement,
+  SourceItem,
+} from "../src/domain/types.js";
+import type {
+  EmbeddingProvider,
+  RelevanceJudge,
+} from "../src/services/ai-gateway.js";
 import {
-  evaluateSourceItem,
-  rankRelevantContexts,
+  finalScore,
+  HybridRelevanceService,
   RELEVANCE_SCORING_VERSION,
+  sanitizeJudgement,
 } from "../src/services/relevance-engine.js";
+import { InMemoryPilRepository } from "./support/in-memory-repository.js";
 
+const actor: Actor = { type: "user", id: "test-user" };
 const now = new Date("2026-07-23T12:00:00Z");
 
-function context(
-  overrides: Partial<ContextItem> & Pick<ContextItem, "id" | "summary">,
-): ContextItem {
-  const { id, summary, ...remainingOverrides } = overrides;
+class DeterministicEmbeddingProvider implements EmbeddingProvider {
+  readonly model = "test-embedding";
+  readonly dimensions = 3;
+  calls: string[][] = [];
+
+  async embed(texts: string[]): Promise<number[][]> {
+    this.calls.push(texts);
+    return texts.map((text) => {
+      const normalized = text.toLowerCase();
+      if (
+        normalized.includes("agent") ||
+        normalized.includes("personal intelligence")
+      ) {
+        return [1, 0, 0];
+      }
+      if (normalized.includes("restaurant")) return [0, 1, 0];
+      return [0, 0, 1];
+    });
+  }
+}
+
+class DeterministicJudge implements RelevanceJudge {
+  readonly model = "test-judge";
+
+  async judge(input: {
+    sourceItem: SourceItem;
+    candidates: HybridContextCandidate[];
+  }): Promise<RelevanceJudgement> {
+    const candidate = input.candidates[0];
+    if (!candidate || input.sourceItem.title.includes("Restaurant")) {
+      return {
+        keep: false,
+        importanceScore: 0.2,
+        userRelevanceScore: 0.1,
+        timeSensitivityScore: 0.2,
+        actionValueScore: 0.1,
+        relatedContextIds: [],
+        reasons: ["与当前目标没有具体关系"],
+        evidence: [],
+        uncertainty: 0.1,
+      };
+    }
+    return {
+      keep: true,
+      importanceScore: 0.8,
+      userRelevanceScore: 0.9,
+      timeSensitivityScore: 0.7,
+      actionValueScore: 0.8,
+      relatedContextIds: [candidate.contextItemId],
+      reasons: ["该更新会直接影响当前 Agent 平台项目"],
+      evidence: [
+        {
+          contextItemId: candidate.contextItemId,
+          sourceQuote: input.sourceItem.title,
+          contextQuote: candidate.summary,
+          explanation: "来源更新与项目目标直接对应",
+        },
+      ],
+      uncertainty: 0.1,
+    };
+  }
+}
+
+async function fixture() {
+  const repository = new InMemoryPilRepository();
+  const user = await repository.createUser(
+    { timezone: "Asia/Shanghai", locale: "zh-CN" },
+    actor,
+  );
+  const context = await repository.createContextItem(
+    user.id,
+    {
+      contextType: "goal",
+      key: "primary_goal",
+      value: { topic: "AI agent platform" },
+      summary: "Build a Personal Intelligence Layer agent platform",
+      sourceType: "user",
+      sourceRef: "test",
+      confidence: 1,
+      approvalStatus: "approved",
+      effectiveFrom: new Date("2026-07-01T00:00:00Z"),
+      effectiveTo: null,
+    },
+    actor,
+  );
+  const connection = await repository.createSourceConnection(
+    user.id,
+    {
+      connectorType: "rss",
+      displayName: "Example",
+      feedUrl: "https://example.com/feed.xml",
+    },
+    actor,
+  );
+  const result = await repository.upsertSourceItem(
+    user.id,
+    connection.id,
+    {
+      externalId: "release-1",
+      sourceUrl: "https://example.com/release-1",
+      title: "Agent platform API release",
+      contentText: "The agent platform adds a context API ready to test.",
+      author: "Example Team",
+      publishedAt: new Date("2026-07-23T08:00:00Z"),
+      fetchedAt: now,
+      contentHash: "a".repeat(64),
+      metadata: {},
+    },
+  );
+  const embeddingProvider = new DeterministicEmbeddingProvider();
+  const service = new HybridRelevanceService({
+    repository,
+    embeddingProvider,
+    judge: new DeterministicJudge(),
+    judgeModel: "test-judge",
+  });
   return {
-    id,
-    userId: "11111111-1111-4111-8111-111111111111",
-    contextType: "goal",
-    key: "primary_goal",
-    value: { topic: "AI agent platform" },
-    summary,
-    sourceType: "user",
-    sourceRef: "test",
-    confidence: 1,
-    approvalStatus: "approved",
-    status: "active",
-    effectiveFrom: new Date("2026-07-01T00:00:00Z"),
-    effectiveTo: null,
-    supersedesId: null,
-    createdAt: now,
-    updatedAt: now,
-    ...remainingOverrides,
+    repository,
+    user,
+    context,
+    sourceItem: result.item,
+    embeddingProvider,
+    service,
   };
 }
 
-function sourceItem(overrides: Partial<SourceItem> = {}): SourceItem {
-  return {
-    id: "22222222-2222-4222-8222-222222222222",
-    userId: "11111111-1111-4111-8111-111111111111",
-    connectionId: "33333333-3333-4333-8333-333333333333",
-    externalId: "release-1",
-    sourceType: "feed_item",
-    sourceUrl: "https://example.com/release-1",
-    title: "Agent platform API release",
-    contentText: "The agent platform adds a context API ready to test.",
-    author: "Example Team",
-    publishedAt: new Date("2026-07-23T08:00:00Z"),
-    fetchedAt: now,
-    contentHash: "a".repeat(64),
-    metadata: {},
-    createdAt: now,
-    updatedAt: now,
-    ...overrides,
-  };
-}
-
-describe("Relevance engine", () => {
-  it("links a source item to effective approved context with reasons", () => {
-    const goal = context({
-      id: "44444444-4444-4444-8444-444444444444",
-      summary: "Build an AI agent platform",
-    });
-    const project = context({
-      id: "55555555-5555-4555-8555-555555555555",
-      contextType: "project",
-      key: "pil",
-      value: { name: "PIL context API" },
-      summary: "PIL context API implementation",
-    });
-
-    const evaluation = evaluateSourceItem(
-      sourceItem(),
-      [goal, project],
+describe("Hybrid relevance engine", () => {
+  it("embeds, retrieves, judges, and records evidence metadata", async () => {
+    const { user, context, sourceItem, service } = await fixture();
+    const evaluation = await service.evaluateSourceItem(
+      user.id,
+      sourceItem,
+      [context],
       now,
     );
 
     expect(evaluation.scoringVersion).toBe(RELEVANCE_SCORING_VERSION);
     expect(evaluation.score).toBeGreaterThan(0);
-    expect(evaluation.userRelevanceScore).toBeGreaterThan(0);
-    expect(evaluation.relatedContextIds).toEqual(
-      expect.arrayContaining([goal.id, project.id]),
-    );
-    expect(evaluation.reasons.join(" ")).toContain("匹配");
-    expect(evaluation.matchedTerms[goal.id]).toEqual(
-      expect.arrayContaining(["agent", "platform"]),
-    );
-  });
-
-  it("gates unrelated information to zero", () => {
-    const evaluation = evaluateSourceItem(
-      sourceItem({
-        title: "Restaurant menu update",
-        contentText: "Seasonal dishes are now available.",
-      }),
-      [
-        context({
-          id: "44444444-4444-4444-8444-444444444444",
-          summary: "Build an AI agent platform",
-        }),
-      ],
-      now,
-    );
-    expect(evaluation.userRelevanceScore).toBe(0);
-    expect(evaluation.score).toBe(0);
-    expect(evaluation.relatedContextIds).toEqual([]);
-  });
-
-  it("gates a weak generic platform match to zero", () => {
-    const evaluation = evaluateSourceItem(
-      sourceItem({
-        title: "Upcoming enterprise support bundle change",
-        contentText: "GitHub Enterprise changes support bundle uploads.",
-      }),
-      [
-        context({
-          id: "44444444-4444-4444-8444-444444444444",
-          summary: "Improve GitHub Copilot usage metrics",
-        }),
-      ],
-      now,
-    );
-    expect(evaluation.userRelevanceScore).toBeGreaterThan(0);
-    expect(evaluation.userRelevanceScore).toBeLessThan(0.15);
-    expect(evaluation.score).toBe(0);
-  });
-
-  it("excludes pending, revoked, and expired context", () => {
-    const candidates = [
-      context({
-        id: "44444444-4444-4444-8444-444444444444",
-        summary: "Agent platform pending",
-        approvalStatus: "pending",
-        status: "pending",
-      }),
-      context({
-        id: "55555555-5555-4555-8555-555555555555",
-        summary: "Agent platform revoked",
-        status: "revoked",
-      }),
-      context({
-        id: "66666666-6666-4666-8666-666666666666",
-        summary: "Agent platform expired",
-        effectiveTo: new Date("2026-07-22T00:00:00Z"),
-      }),
-    ];
-    expect(
-      rankRelevantContexts("agent platform", candidates, { now }),
-    ).toEqual([]);
-  });
-
-  it("retrieves Chinese context using deterministic terms", () => {
-    const project = context({
-      id: "77777777-7777-4777-8777-777777777777",
-      contextType: "project",
-      value: { name: "个人智能层" },
-      summary: "构建个人智能层的情报系统",
+    expect(evaluation.relatedContextIds).toEqual([context.id]);
+    expect(evaluation.judgement.evidence[0]).toMatchObject({
+      contextItemId: context.id,
     });
-    const matches = rankRelevantContexts(
-      "个人智能情报应该如何排序",
-      [project],
-      { now },
+    expect(evaluation.retrieval).toMatchObject({
+      embeddingModel: "test-embedding",
+      embeddingDimensions: 3,
+      fusion: "rrf-k60",
+    });
+  });
+
+  it("reuses a current context embedding on later retrieval", async () => {
+    const { user, context, embeddingProvider, service } = await fixture();
+    await service.retrieveContexts(
+      user.id,
+      "agent platform roadmap",
+      [context],
+      5,
+      now,
     );
-    expect(matches[0]?.contextItemId).toBe(project.id);
-    expect(matches[0]?.matchedTerms.length).toBeGreaterThan(0);
+    await service.retrieveContexts(
+      user.id,
+      "agent platform architecture",
+      [context],
+      5,
+      now,
+    );
+
+    const contextEmbeddingCalls = embeddingProvider.calls.filter((call) =>
+      call.some((text) => text.includes("primary_goal")),
+    );
+    expect(contextEmbeddingCalls).toHaveLength(1);
+  });
+
+  it("rejects model references and evidence outside retrieved candidates", () => {
+    const validId = "44444444-4444-4444-8444-444444444444";
+    const hallucinatedId = "55555555-5555-4555-8555-555555555555";
+    const context = {
+      id: validId,
+      contextType: "goal",
+      summary: "Build PIL",
+    } as ContextItem;
+    const candidates: HybridContextCandidate[] = [
+      {
+        context,
+        contextItemId: validId,
+        contextType: "goal",
+        summary: "Build PIL",
+        score: 0.03,
+        vectorSimilarity: 0.8,
+        lexicalSimilarity: 0.4,
+      },
+    ];
+    const judgement = sanitizeJudgement(
+      {
+        keep: true,
+        importanceScore: 1,
+        userRelevanceScore: 1,
+        timeSensitivityScore: 1,
+        actionValueScore: 1,
+        relatedContextIds: [hallucinatedId],
+        reasons: ["unsupported"],
+        evidence: [
+          {
+            contextItemId: hallucinatedId,
+            sourceQuote: "x",
+            contextQuote: "y",
+            explanation: "z",
+          },
+        ],
+        uncertainty: 0,
+      },
+      candidates,
+      {
+        title: "Source title",
+        contentText: "Source content",
+      } as SourceItem,
+    );
+    expect(judgement.keep).toBe(false);
+    expect(judgement.relatedContextIds).toEqual([]);
+    expect(judgement.evidence).toEqual([]);
+  });
+
+  it("gates weak relevance and discounts uncertain judgements", () => {
+    const base: RelevanceJudgement = {
+      keep: true,
+      importanceScore: 0.8,
+      userRelevanceScore: 0.9,
+      timeSensitivityScore: 0.7,
+      actionValueScore: 0.8,
+      relatedContextIds: ["44444444-4444-4444-8444-444444444444"],
+      reasons: ["supported"],
+      evidence: [
+        {
+          contextItemId: "44444444-4444-4444-8444-444444444444",
+          sourceQuote: "source",
+          contextQuote: "context",
+          explanation: "relation",
+        },
+      ],
+      uncertainty: 0,
+    };
+    expect(
+      finalScore({ ...base, userRelevanceScore: 0.44 }, 0.8),
+    ).toBe(0);
+    expect(finalScore({ ...base, uncertainty: 0.8 }, 0.8)).toBeLessThan(
+      finalScore(base, 0.8),
+    );
   });
 });

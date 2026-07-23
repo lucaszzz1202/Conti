@@ -3,10 +3,17 @@ import type { FastifyInstance } from "fastify";
 import { buildApp } from "../src/app.js";
 import { UpstreamError } from "../src/domain/errors.js";
 import type {
+  ContextItem,
+  ContextMatch,
+  SourceItem,
+  UpsertRelevanceEvaluationInput,
+} from "../src/domain/types.js";
+import type {
   FeedSource,
   FetchFeedInput,
   FetchFeedResult,
 } from "../src/services/feed-source.js";
+import type { RelevanceService } from "../src/services/relevance-engine.js";
 import { InMemoryPilRepository } from "./support/in-memory-repository.js";
 
 class StubFeedSource implements FeedSource {
@@ -50,15 +57,94 @@ class StubFeedSource implements FeedSource {
   }
 }
 
+class StubRelevanceService implements RelevanceService {
+  readonly scoringVersion = "hybrid-rrf-judge-v1";
+  readonly evaluatedTitles: string[] = [];
+
+  async retrieveContexts(
+    _userId: string,
+    _query: string,
+    contexts: ContextItem[],
+    limit: number,
+  ): Promise<ContextMatch[]> {
+    return contexts.slice(0, limit).map((context) => ({
+      contextItemId: context.id,
+      contextType: context.contextType,
+      summary: context.summary,
+      score: 0.03,
+      vectorSimilarity: 0.9,
+      lexicalSimilarity: 0.5,
+    }));
+  }
+
+  async evaluateSourceItem(
+    _userId: string,
+    item: SourceItem,
+    contexts: ContextItem[],
+  ): Promise<UpsertRelevanceEvaluationInput> {
+    this.evaluatedTitles.push(item.title);
+    const context = contexts[0];
+    const relevant = item.title.includes("Agent") && context !== undefined;
+    const relatedContextIds = relevant && context ? [context.id] : [];
+    const judgement = {
+      keep: relevant,
+      importanceScore: relevant ? 0.8 : 0.2,
+      userRelevanceScore: relevant ? 0.9 : 0.1,
+      timeSensitivityScore: 0.7,
+      actionValueScore: relevant ? 0.8 : 0.1,
+      relatedContextIds,
+      reasons: [
+        relevant
+          ? "该更新有证据支持其直接影响当前目标"
+          : "没有证据表明该信息影响当前目标",
+      ],
+      evidence:
+        relevant && context
+          ? [
+              {
+                contextItemId: context.id,
+                sourceQuote: item.title,
+                contextQuote: context.summary,
+                explanation: "来源与目标直接相关",
+              },
+            ]
+          : [],
+      uncertainty: 0.1,
+    };
+    return {
+      sourceItemId: item.id,
+      score: relevant ? 0.82 : 0,
+      importanceScore: judgement.importanceScore,
+      userRelevanceScore: judgement.userRelevanceScore,
+      timeSensitivityScore: judgement.timeSensitivityScore,
+      actionValueScore: judgement.actionValueScore,
+      noveltyScore: 1,
+      relatedContextIds,
+      reasons: judgement.reasons,
+      scoringVersion: this.scoringVersion,
+      judgeModel: "stub-judge",
+      promptVersion: "relevance-judge-v1",
+      judgement,
+      retrieval: {
+        embeddingModel: "stub-embedding",
+        fusion: "rrf-k60",
+      },
+    };
+  }
+}
+
 describe("Source API", () => {
   let app: FastifyInstance;
   let feedSource: StubFeedSource;
+  let relevanceService: StubRelevanceService;
 
   beforeEach(() => {
     feedSource = new StubFeedSource();
+    relevanceService = new StubRelevanceService();
     app = buildApp({
       repository: new InMemoryPilRepository(),
       feedSource,
+      relevanceService,
       logger: false,
     });
   });
@@ -251,16 +337,21 @@ describe("Source API", () => {
     expect(firstRun.statusCode).toBe(200);
     expect(firstRun.json().data).toMatchObject({
       evaluated: 2,
-      scoringVersion: "heuristic-v1",
+      scoringVersion: "hybrid-rrf-judge-v1",
     });
     expect(firstRun.json().data.evaluations[0]).toMatchObject({
       sourceItemId: expect.any(String),
-      scoringVersion: "heuristic-v1",
+      scoringVersion: "hybrid-rrf-judge-v1",
+      judgeModel: "stub-judge",
     });
     expect(firstRun.json().data.evaluations[0].score).toBeGreaterThan(0);
     expect(firstRun.json().data.evaluations[0].relatedContextIds).toContain(
       contextItemId,
     );
+    expect(relevanceService.evaluatedTitles).toEqual([
+      "Developer tools",
+      "Agent platform update",
+    ]);
 
     await runEvaluation();
     const evaluationsResponse = await app.inject({
@@ -270,6 +361,9 @@ describe("Source API", () => {
     expect(evaluationsResponse.statusCode).toBe(200);
     expect(evaluationsResponse.json().data).toHaveLength(1);
     expect(evaluationsResponse.json().data[0].reasons[0]).toContain("目标");
+    expect(
+      evaluationsResponse.json().data[0].judgement.evidence[0],
+    ).toMatchObject({ contextItemId });
 
     const allEvaluationsResponse = await app.inject({
       method: "GET",

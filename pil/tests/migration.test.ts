@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
+import { vector } from "@electric-sql/pglite/vector";
 import { describe, expect, it } from "vitest";
 
 const migrationsDirectory = fileURLToPath(
@@ -10,14 +11,29 @@ const migrationsDirectory = fileURLToPath(
 
 describe("PostgreSQL migration", () => {
   it("creates the current schema and enforces ownership and deduplication", async () => {
-    const database = new PGlite();
+    const database = new PGlite({ extensions: { vector } });
     const migrationFiles = (await readdir(migrationsDirectory))
       .filter((name) => name.endsWith(".sql"))
       .sort();
     for (const migrationFile of migrationFiles) {
-      await database.exec(
-        await readFile(join(migrationsDirectory, migrationFile), "utf8"),
+      const rawSql = await readFile(
+        join(migrationsDirectory, migrationFile),
+        "utf8",
       );
+      if (migrationFile === "004_hybrid_retrieval.sql") {
+        expect(rawSql).toContain("CREATE EXTENSION IF NOT EXISTS pg_trgm");
+        expect(rawSql).toContain("context_items_text_trgm_idx");
+      }
+      const pgliteCompatibleSql =
+        migrationFile === "004_hybrid_retrieval.sql"
+          ? rawSql
+              .replace("CREATE EXTENSION IF NOT EXISTS pg_trgm;\n", "")
+              .replace(
+                /CREATE INDEX context_items_text_trgm_idx[\s\S]*?;\n/,
+                "",
+              )
+          : rawSql;
+      await database.exec(pgliteCompatibleSql);
     }
 
     const tables = await database.query<{ table_name: string }>(`
@@ -151,7 +167,8 @@ describe("PostgreSQL migration", () => {
           id, user_id, source_item_id, score, importance_score,
           user_relevance_score, time_sensitivity_score, action_value_score,
           novelty_score, related_context_ids, reasons_json,
-          matched_terms_json, scoring_version
+          matched_terms_json, scoring_version, judge_model,
+          prompt_version, judgement_json, retrieval_json
         )
         VALUES (
           '77777777-7777-4777-8777-777777777777',
@@ -166,7 +183,11 @@ describe("PostgreSQL migration", () => {
           ARRAY['22222222-2222-4222-8222-222222222222']::UUID[],
           '["Matched goal"]'::JSONB,
           '{}'::JSONB,
-          'heuristic-v1'
+          'hybrid-rrf-judge-v1',
+          'test-judge',
+          'relevance-judge-v1',
+          '{"keep":true}'::JSONB,
+          '{"fusion":"rrf-k60"}'::JSONB
         )
       `,
       [userId],
@@ -177,7 +198,8 @@ describe("PostgreSQL migration", () => {
           INSERT INTO relevance_evaluations (
             id, user_id, source_item_id, score, importance_score,
             user_relevance_score, time_sensitivity_score, action_value_score,
-            novelty_score, scoring_version
+            novelty_score, scoring_version, judge_model,
+            prompt_version, judgement_json, retrieval_json
           )
           VALUES (
             '88888888-8888-4888-8888-888888888888',
@@ -189,7 +211,11 @@ describe("PostgreSQL migration", () => {
             0.5,
             0.5,
             1,
-            'heuristic-v1'
+            'hybrid-rrf-judge-v1',
+            'test-judge',
+            'relevance-judge-v1',
+            '{}'::JSONB,
+            '{}'::JSONB
           )
         `,
         [userId],

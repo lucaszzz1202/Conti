@@ -16,6 +16,9 @@ import type {
   CreateContextItemInput,
   CreateSourceConnectionInput,
   CreateUserInput,
+  EmbeddingState,
+  HybridContextCandidate,
+  NearestSourceItem,
   RelevanceEvaluation,
   RelevanceEvaluationFilters,
   SourceConnection,
@@ -114,10 +117,19 @@ interface RelevanceEvaluationRow {
   novelty_score: string | number;
   related_context_ids: string[];
   reasons_json: string[];
-  matched_terms_json: Record<string, string[]>;
   scoring_version: string;
+  judge_model: string;
+  prompt_version: string;
+  judgement_json: RelevanceEvaluation["judgement"];
+  retrieval_json: Record<string, unknown>;
   created_at: Date;
   updated_at: Date;
+}
+
+interface HybridContextCandidateRow extends ContextItemRow {
+  fused_score: string | number;
+  vector_similarity: string | number | null;
+  lexical_similarity: string | number | null;
 }
 
 function mapUser(row: UserRow): User {
@@ -218,11 +230,24 @@ function mapRelevanceEvaluation(
     noveltyScore: Number(row.novelty_score),
     relatedContextIds: row.related_context_ids,
     reasons: row.reasons_json,
-    matchedTerms: row.matched_terms_json,
     scoringVersion: row.scoring_version,
+    judgeModel: row.judge_model,
+    promptVersion: row.prompt_version,
+    judgement: row.judgement_json,
+    retrieval: row.retrieval_json,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function toVectorLiteral(embedding: number[]): string {
+  if (
+    embedding.length !== 1024 ||
+    embedding.some((value) => !Number.isFinite(value))
+  ) {
+    throw new ValidationError("Embedding must contain 1024 finite values");
+  }
+  return `[${embedding.join(",")}]`;
 }
 
 function statusForApproval(approvalStatus: ApprovalStatus): ContextStatus {
@@ -878,6 +903,190 @@ export class PostgresPilRepository implements PilRepository {
     return result.rows[0] ? mapSourceItem(result.rows[0]) : null;
   }
 
+  async listContextEmbeddingStates(
+    userId: string,
+    contextItemIds: string[],
+  ): Promise<EmbeddingState[]> {
+    if (contextItemIds.length === 0) return [];
+    const result = await this.pool.query<{
+      id: string;
+      embedding_model: string;
+      embedding_content_hash: string;
+    }>(
+      `
+        SELECT id, embedding_model, embedding_content_hash
+        FROM context_items
+        WHERE user_id = $1
+          AND id = ANY($2::UUID[])
+          AND embedding IS NOT NULL
+          AND embedding_model IS NOT NULL
+          AND embedding_content_hash IS NOT NULL
+      `,
+      [userId, contextItemIds],
+    );
+    return result.rows.map((row) => ({
+      id: row.id,
+      model: row.embedding_model,
+      contentHash: row.embedding_content_hash,
+    }));
+  }
+
+  async saveContextEmbedding(
+    userId: string,
+    contextItemId: string,
+    embedding: number[],
+    model: string,
+    contentHash: string,
+  ): Promise<void> {
+    const result = await this.pool.query(
+      `
+        UPDATE context_items
+        SET embedding = $3::vector,
+            embedding_model = $4,
+            embedding_content_hash = $5,
+            embedded_at = CURRENT_TIMESTAMP
+        WHERE user_id = $1 AND id = $2
+      `,
+      [userId, contextItemId, toVectorLiteral(embedding), model, contentHash],
+    );
+    if (!result.rowCount) throw new NotFoundError("Context item not found");
+  }
+
+  async saveSourceItemEmbedding(
+    userId: string,
+    sourceItemId: string,
+    embedding: number[],
+    model: string,
+    contentHash: string,
+  ): Promise<void> {
+    const result = await this.pool.query(
+      `
+        UPDATE source_items
+        SET embedding = $3::vector,
+            embedding_model = $4,
+            embedding_content_hash = $5,
+            embedded_at = CURRENT_TIMESTAMP
+        WHERE user_id = $1 AND id = $2
+      `,
+      [userId, sourceItemId, toVectorLiteral(embedding), model, contentHash],
+    );
+    if (!result.rowCount) throw new NotFoundError("Source item not found");
+  }
+
+  async searchContextCandidates(
+    userId: string,
+    queryText: string,
+    queryEmbedding: number[],
+    limit: number,
+  ): Promise<HybridContextCandidate[]> {
+    const candidateLimit = Math.max(limit * 3, 20);
+    const result = await this.pool.query<HybridContextCandidateRow>(
+      `
+        WITH eligible AS MATERIALIZED (
+          SELECT *
+          FROM context_items
+          WHERE user_id = $1
+            AND status = 'active'
+            AND approval_status = 'approved'
+            AND effective_from <= CURRENT_TIMESTAMP
+            AND (effective_to IS NULL OR effective_to > CURRENT_TIMESTAMP)
+        ),
+        vector_ranked AS (
+          SELECT
+            id,
+            ROW_NUMBER() OVER (ORDER BY embedding <=> $2::vector) AS rank,
+            1 - (embedding <=> $2::vector) AS similarity
+          FROM eligible
+          WHERE embedding IS NOT NULL
+          ORDER BY embedding <=> $2::vector
+          LIMIT $4
+        ),
+        lexical_ranked AS (
+          SELECT
+            id,
+            ROW_NUMBER() OVER (
+              ORDER BY similarity(LOWER(key || ' ' || summary), LOWER($3)) DESC
+            ) AS rank,
+            similarity(LOWER(key || ' ' || summary), LOWER($3)) AS similarity
+          FROM eligible
+          WHERE similarity(LOWER(key || ' ' || summary), LOWER($3)) > 0.02
+          ORDER BY similarity(LOWER(key || ' ' || summary), LOWER($3)) DESC
+          LIMIT $4
+        ),
+        fused AS (
+          SELECT
+            COALESCE(vector_ranked.id, lexical_ranked.id) AS id,
+            COALESCE(1.0 / (60 + vector_ranked.rank), 0)
+              + COALESCE(1.0 / (60 + lexical_ranked.rank), 0) AS fused_score,
+            vector_ranked.similarity AS vector_similarity,
+            lexical_ranked.similarity AS lexical_similarity
+          FROM vector_ranked
+          FULL OUTER JOIN lexical_ranked USING (id)
+        )
+        SELECT eligible.*, fused.fused_score,
+               fused.vector_similarity, fused.lexical_similarity
+        FROM fused
+        JOIN eligible USING (id)
+        ORDER BY fused.fused_score DESC, eligible.id
+        LIMIT $5
+      `,
+      [
+        userId,
+        toVectorLiteral(queryEmbedding),
+        queryText,
+        candidateLimit,
+        limit,
+      ],
+    );
+    return result.rows.map((row) => ({
+      context: mapContextItem(row),
+      contextItemId: row.id,
+      contextType: row.context_type,
+      summary: row.summary,
+      score: Number(row.fused_score),
+      vectorSimilarity:
+        row.vector_similarity === null ? null : Number(row.vector_similarity),
+      lexicalSimilarity:
+        row.lexical_similarity === null
+          ? null
+          : Number(row.lexical_similarity),
+    }));
+  }
+
+  async findNearestPriorSourceItem(
+    userId: string,
+    sourceItem: SourceItem,
+    queryEmbedding: number[],
+  ): Promise<NearestSourceItem | null> {
+    const result = await this.pool.query<{
+      id: string;
+      similarity: string | number;
+    }>(
+      `
+        SELECT id, 1 - (embedding <=> $3::vector) AS similarity
+        FROM source_items
+        WHERE user_id = $1
+          AND id <> $2
+          AND embedding IS NOT NULL
+          AND COALESCE(published_at, fetched_at)
+              < COALESCE($4::TIMESTAMPTZ, $5::TIMESTAMPTZ)
+        ORDER BY embedding <=> $3::vector
+        LIMIT 1
+      `,
+      [
+        userId,
+        sourceItem.id,
+        toVectorLiteral(queryEmbedding),
+        sourceItem.publishedAt,
+        sourceItem.fetchedAt,
+      ],
+    );
+    const row = result.rows[0];
+    return row
+      ? { sourceItemId: row.id, similarity: Number(row.similarity) }
+      : null;
+  }
+
   async upsertRelevanceEvaluation(
     userId: string,
     input: UpsertRelevanceEvaluationInput,
@@ -903,12 +1112,14 @@ export class PostgresPilRepository implements PilRepository {
             id, user_id, source_item_id, score, importance_score,
             user_relevance_score, time_sensitivity_score,
             action_value_score, novelty_score, related_context_ids,
-            reasons_json, matched_terms_json, scoring_version
+            reasons_json, scoring_version, judge_model, prompt_version,
+            judgement_json, retrieval_json
           )
           VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9, $10,
-            $11, $12, $13
+            $11, $12, $13, $14,
+            $15, $16
           )
           ON CONFLICT (user_id, source_item_id, scoring_version) DO UPDATE
           SET
@@ -920,7 +1131,10 @@ export class PostgresPilRepository implements PilRepository {
             novelty_score = EXCLUDED.novelty_score,
             related_context_ids = EXCLUDED.related_context_ids,
             reasons_json = EXCLUDED.reasons_json,
-            matched_terms_json = EXCLUDED.matched_terms_json,
+            judge_model = EXCLUDED.judge_model,
+            prompt_version = EXCLUDED.prompt_version,
+            judgement_json = EXCLUDED.judgement_json,
+            retrieval_json = EXCLUDED.retrieval_json,
             updated_at = CURRENT_TIMESTAMP
           RETURNING *
         `,
@@ -936,8 +1150,11 @@ export class PostgresPilRepository implements PilRepository {
           input.noveltyScore,
           input.relatedContextIds,
           JSON.stringify(input.reasons),
-          JSON.stringify(input.matchedTerms),
           input.scoringVersion,
+          input.judgeModel,
+          input.promptVersion,
+          JSON.stringify(input.judgement),
+          JSON.stringify(input.retrieval),
         ],
       );
       await insertAudit(client, {

@@ -15,7 +15,8 @@ Sprint 1 已完成 User Context 核心，Sprint 2 已开始真实信息源接入
 - PostgreSQL 数据迁移与约束
 - 自动化测试与开发机真实数据库验证
 - RSS 2.0 / Atom Feed 连接、同步、标准化与去重
-- 当前有效 Context 检索与可解释相关性评估
+- pgvector + pg_trgm Hybrid Retrieval
+- 结构化模型判定、可反查证据与历史 Novelty
 
 后端代码和启动说明位于 [`pil/`](./pil/)。
 
@@ -31,7 +32,8 @@ Sprint 2 当前链路：
 ```text
 RSS / Atom Source Connection
 → Source Item 标准化与去重
-→ User Context 检索
-→ 可解释的 Relevance Evaluation
+→ pgvector / pg_trgm 双路召回与 RRF
+→ 结构化 Judge 与证据校验
+→ 版本化 Relevance Evaluation
 → Daily Brief
 ```

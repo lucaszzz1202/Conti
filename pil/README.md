@@ -425,6 +425,25 @@ PIL_PIPELINE_BRIEF_LOCAL_TIME=08:00
 RSS 的 `ETag / Last-Modified` 检查不调用模型；无新增或内容变化时 Judge 调用数为零。
 `pipeline_runs.stats_json` 记录每轮同步、Embedding、Judge、Brief 和投递数量。
 
+### AgentMail.to 自动投递
+
+PIL 可直接使用 AgentMail.to 的 SMTP Relay，无需逐封人工确认。它与
+`agent.qq.com` 的交互式 Agent Mail CLI 是不同产品。创建 `@agentmail.to`
+Inbox 和 API Key 后配置：
+
+```text
+SMTP_HOST=smtp.agentmail.to
+SMTP_PORT=465
+SMTP_SECURE=true
+SMTP_USER=pil-brief@agentmail.to
+SMTP_PASSWORD=<AgentMail API key>
+SMTP_FROM="PIL <pil-brief@agentmail.to>"
+```
+
+API Key 只保存在部署环境的 `0600` 文件中，不进入仓库。重复执行首次安装脚本时，
+若新安装参数未显式提供 SMTP 配置，会保留远端现有的 `SMTP_*` 配置。第一版外部
+邮件只应包含公开 Source 摘要与引用，不应投递原始 Context 或内部敏感内容。
+
 ## 质量检查
 
 ```bash

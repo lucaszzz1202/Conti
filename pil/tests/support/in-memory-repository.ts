@@ -939,6 +939,7 @@ export class InMemoryPilRepository implements PilRepository {
       scoringVersion: input.scoringVersion,
       judgeModel: input.judgeModel,
       promptVersion: input.promptVersion,
+      sourceContentHash: input.sourceContentHash,
       judgement: clone(input.judgement),
       retrieval: clone(input.retrieval),
       createdAt: existing?.createdAt ?? now,

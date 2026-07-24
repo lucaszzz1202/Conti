@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the Conti PIL pipeline every two hours
+
+[Timer]
+OnCalendar=*-*-* 00/2:00:00
+Persistent=true
+RandomizedDelaySec=5min
+AccuracySec=1min
+Unit=pil-pipeline.service
+
+[Install]
+WantedBy=timers.target

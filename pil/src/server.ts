@@ -8,10 +8,16 @@ import { AgentContextService } from "./services/agent-context-service.js";
 import { DailyBriefService } from "./services/brief-service.js";
 import { HttpFeedSource } from "./services/feed-source.js";
 import { HybridRelevanceService } from "./services/relevance-engine.js";
+import { PostgresDeliveryStore } from "./delivery/delivery-store.js";
+import {
+  BriefDeliveryService,
+  SmtpEmailSender,
+} from "./services/brief-delivery-service.js";
 
 const config = loadConfig();
 const pool = createPool(config.DATABASE_URL);
 const repository = new PostgresPilRepository(pool);
+const deliveryStore = new PostgresDeliveryStore(pool);
 const feedSource = new HttpFeedSource({
   timeoutMs: config.FEED_FETCH_TIMEOUT_MS,
   allowProxyFakeIps: config.FEED_ALLOW_PROXY_FAKE_IPS,
@@ -45,6 +51,22 @@ const briefService = gateway
     })
   : undefined;
 const agentHookService = new AgentHookService(repository);
+const emailSender =
+  config.SMTP_HOST && config.SMTP_FROM
+    ? new SmtpEmailSender({
+        host: config.SMTP_HOST,
+        port: config.SMTP_PORT,
+        secure: config.SMTP_SECURE,
+        ...(config.SMTP_USER && config.SMTP_PASSWORD
+          ? { user: config.SMTP_USER, password: config.SMTP_PASSWORD }
+          : {}),
+        from: config.SMTP_FROM,
+      })
+    : undefined;
+const briefDeliveryService = new BriefDeliveryService(
+  deliveryStore,
+  emailSender,
+);
 const agentContextService =
   relevanceService && briefService
     ? new AgentContextService({
@@ -63,6 +85,7 @@ const app = buildApp({
     ? { agentAdapterToken: config.AGENT_ADAPTER_TOKEN }
     : {}),
   agentHookService,
+  briefDeliveryService,
   logger: true,
 });
 

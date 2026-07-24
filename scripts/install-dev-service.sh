@@ -32,6 +32,11 @@ printf '%s\n' \
   "EMBEDDING_DIMENSIONS=1024" \
   "JUDGE_MODEL=gpt-5.4-mini" \
   "AGENT_ADAPTER_TOKEN=$adapter_token" \
+  "PIL_PIPELINE_BASE_URL=http://127.0.0.1:3000" \
+  "PIL_PIPELINE_USER_IDS=$PIL_USER_ID" \
+  "PIL_PIPELINE_MAX_ITEMS_PER_RUN=20" \
+  "PIL_PIPELINE_MAX_EVALUATIONS_24H=50" \
+  "PIL_PIPELINE_BRIEF_LOCAL_TIME=08:00" \
   >"$temporary_directory/pil.env"
 
 jq -n \
@@ -42,6 +47,7 @@ jq -n \
     baseUrl: $baseUrl,
     userId: $userId,
     token: $token,
+    autoInject: false,
     stateDirectory: ".pil-adapter",
     resolveTimeoutMs: 1500,
     eventTimeoutMs: 500,
@@ -61,6 +67,8 @@ rsync -az --delete \
 scp \
   "$temporary_directory/pil.env" \
   "$repo_root/ops/systemd/pil.service" \
+  "$repo_root/ops/systemd/pil-pipeline.service" \
+  "$repo_root/ops/systemd/pil-pipeline.timer" \
   dev-server:/tmp/
 
 ssh dev-server "
@@ -68,7 +76,9 @@ ssh dev-server "
   mkdir -p '$remote_config' /home/opsuser/.config/systemd/user
   install -m 600 /tmp/pil.env '$remote_config/pil.env'
   install -m 644 /tmp/pil.service /home/opsuser/.config/systemd/user/pil.service
-  rm -f /tmp/pil.env /tmp/pil.service
+  install -m 644 /tmp/pil-pipeline.service /home/opsuser/.config/systemd/user/pil-pipeline.service
+  install -m 644 /tmp/pil-pipeline.timer /home/opsuser/.config/systemd/user/pil-pipeline.timer
+  rm -f /tmp/pil.env /tmp/pil.service /tmp/pil-pipeline.service /tmp/pil-pipeline.timer
   cd '$remote_app'
   docker compose up -d postgres
   npm ci
@@ -77,7 +87,9 @@ ssh dev-server "
   npm test
   npm run build
   systemctl --user daemon-reload
-  systemctl --user enable --now pil
+  systemctl --user enable pil
+  systemctl --user restart pil
+  systemctl --user enable --now pil-pipeline.timer
 "
 
 mkdir -p "$HOME/Library/LaunchAgents"

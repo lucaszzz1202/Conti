@@ -15,11 +15,13 @@ Personal Intelligence Layer 的可运行后端，当前实现 User Context 与 R
 - 结构化模型判定、原文证据、不确定性和版本化 Relevance Evaluation
 - 基于历史 Source Item 向量近邻的 Novelty 计算
 - 同日幂等、逐条可追溯的 Daily Intelligence Brief
+- 用户配置的 Email 投递渠道、发送去重与失败重试
+- 两小时增量 Pipeline、Judge 前置过滤与滚动预算熔断
 - 无 UI、批量幂等的 Agent Hook 事件接入
 - 原始事件、派生反馈信号和排序影响分层存储
 - 仅由显式反馈或成功行动产生的有界、可过期排序调整
 - Claude Code 与 Codex 的项目级 Runtime Hook Adapter
-- 当前任务相关 Context 的隐藏注入、磁盘事件队列与 fail-open
+- 默认关闭的 Agent 自动注入、显式拉取、磁盘事件队列与 fail-open
 - PostgreSQL 数据约束与迁移校验
 
 ## 本地启动
@@ -78,6 +80,11 @@ curl http://127.0.0.1:3000/health
 | `POST` | `/v1/users/:userId/briefs/generate` | 生成指定日期或今日 Brief |
 | `GET` | `/v1/users/:userId/briefs/today` | 查询用户时区内的今日 Brief |
 | `GET` | `/v1/users/:userId/briefs/:briefDate` | 按日期查询 Brief |
+| `POST` | `/v1/users/:userId/delivery-channels` | 配置 Email 投递渠道 |
+| `GET` | `/v1/users/:userId/delivery-channels` | 查询投递渠道 |
+| `DELETE` | `/v1/users/:userId/delivery-channels/:channelId` | 停用投递渠道 |
+| `GET` | `/v1/users/:userId/brief-deliveries` | 查询 Brief 投递记录 |
+| `POST` | `/v1/users/:userId/briefs/:briefDate/deliver` | 投递到当前到期渠道 |
 | `POST` | `/v1/users/:userId/agent-context/resolve` | 为当前 Agent 任务解析相关 Context |
 | `POST` | `/v1/users/:userId/agent-events` | 批量记录 Agent Hook 事件并派生可信反馈 |
 | `GET` | `/v1/users/:userId/audit-events` | 查询审计记录 |
@@ -180,6 +187,11 @@ Score =
 User Relevance 低于 `0.45`、没有关联 Context 或没有可反查证据，总分强制为 `0`。
 同一 Source Item 使用相同评分版本重复运行时更新原评估，不产生重复记录。
 
+自动 Pipeline 不会全量重算历史数据。它只选择尚无当前评分版本，或者
+`source_content_hash` 已变化的 Source Item。进入 Judge 前还必须满足向量相似度
+`0.30` 或词面相似度 `0.04`；明显无关的条目只保存低分结果，不调用 Judge。每轮最多
+20 条，滚动 24 小时最多 50 次 Judge。
+
 每条结果同时记录：
 
 - `judgeModel` 与 `promptVersion`
@@ -205,6 +217,10 @@ Evidence-backed Relevance Evaluations
 不接受模型自行生成。相同用户和日期重复调用返回同一份 Brief，不重复调用模型；
 失败记录为 `failed`，可以在修复上游问题后重试。
 
+Brief 默认不注入正在进行的 Agent 任务。用户通过 `delivery_channels` 配置 Email
+收件地址、当地发送时间、最低分数和最多条数。发送结果写入 `brief_deliveries`；
+同一 Brief 与渠道只成功发送一次，失败最多重试三次。SMTP 凭据只存在部署环境。
+
 示例：
 
 ```bash
@@ -215,8 +231,9 @@ curl -X POST http://127.0.0.1:3000/v1/users/<user-id>/briefs/generate \
 
 ## Agent Hook Feedback
 
-PIL 不要求用户进入产品 UI，也不在 Agent TUI 中插入按钮。Agent Runtime 在已有
-生命周期中异步批量发送以下事件：
+PIL 不要求用户进入产品 UI，也不在 Agent TUI 中插入按钮。自动 Context 注入默认
+关闭；只有用户明确启用 `autoInject` 时，Agent Runtime 才在已有生命周期中异步批量
+发送以下事件：
 
 ```text
 on_context_injected
@@ -266,8 +283,9 @@ curl -X POST http://127.0.0.1:3000/v1/users/<user-id>/agent-events \
 
 ## Claude Code 与 Codex Adapter
 
-Adapter 是随 Agent Runtime 运行的薄客户端，不是新的 Agent，也不提供 UI。两种
-Runtime 共用同一套 Core：
+Adapter 是随 Agent Runtime 运行的薄客户端，不是新的 Agent，也不提供 UI。默认
+`autoInject=false`，不会请求 Context、占用当前任务 Token 或记录没有 Brief Trace
+的行为事件。显式启用后，两种 Runtime 共用同一套 Core：
 
 ```text
 UserPromptSubmit
@@ -307,6 +325,7 @@ cp .pil-adapter.json.example .pil-adapter.json
   "baseUrl": "http://127.0.0.1:3000",
   "userId": "<pil-user-id>",
   "token": "<same-as-AGENT_ADAPTER_TOKEN>",
+  "autoInject": false,
   "stateDirectory": ".pil-adapter",
   "resolveTimeoutMs": 750,
   "eventTimeoutMs": 250,
@@ -321,6 +340,7 @@ cp .pil-adapter.json.example .pil-adapter.json
 PIL_BASE_URL
 PIL_USER_ID
 PIL_ADAPTER_TOKEN
+PIL_AUTO_INJECT
 PIL_ADAPTER_CONFIG
 PIL_ADAPTER_STATE_DIR
 PIL_RESOLVE_TIMEOUT_MS
@@ -331,7 +351,8 @@ PIL_CONTEXT_MAX_ITEMS
 
 Codex 会要求对新增或变化的项目 Hook 做一次安全审查；在受信任仓库中通过
 `/hooks` 检查并信任即可。Claude Code 读取项目 `.claude/settings.json`。
-这是安装时的一次性安全边界，正常任务运行时不显示 PIL 按钮或反馈提示。
+这是安装时的一次性安全边界。默认配置下 Hook 不注入 Brief；用户明确选择 Agent
+渠道后才可把 `autoInject` 改为 `true`。
 
 运行行为：
 
@@ -355,6 +376,7 @@ Claude Code / Codex
 → launchd 保活的 SSH Tunnel
 → dev-server 127.0.0.1:3000
 → systemd --user 保活的 PIL API
+→ systemd timer 每两小时运行增量 Pipeline
 → PostgreSQL（仅远端 127.0.0.1:5433）
 ```
 
@@ -373,6 +395,7 @@ PIL_USER_ID='<user-id>' \
 - 在本机安装并加载 `ai.mcd.pil-tunnel` LaunchAgent
 - 生成权限为 `0600` 且被 Git 忽略的 `.pil-adapter.json`
 - 完成迁移、测试、构建和本机隧道健康检查
+- 启用 `pil-pipeline.timer`，每两小时增量同步和评估
 
 代码更新后执行：
 
@@ -390,6 +413,17 @@ launchctl print "gui/$(id -u)/ai.mcd.pil-tunnel"
 
 服务端只监听回环地址；Adapter 请求还需要 Bearer Token。SSH 断线、API 进程退出和
 机器重启后分别由 launchd、systemd 用户服务和 Docker restart policy 恢复。
+
+Pipeline 默认保护参数：
+
+```text
+PIL_PIPELINE_MAX_ITEMS_PER_RUN=20
+PIL_PIPELINE_MAX_EVALUATIONS_24H=50
+PIL_PIPELINE_BRIEF_LOCAL_TIME=08:00
+```
+
+RSS 的 `ETag / Last-Modified` 检查不调用模型；无新增或内容变化时 Judge 调用数为零。
+`pipeline_runs.stats_json` 记录每轮同步、Embedding、Judge、Brief 和投递数量。
 
 ## 质量检查
 

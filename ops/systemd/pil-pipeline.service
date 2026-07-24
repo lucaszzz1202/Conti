@@ -1,0 +1,25 @@
+[Unit]
+Description=Conti PIL incremental intelligence pipeline
+After=network-online.target pil.service
+Wants=network-online.target
+Requires=pil.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/pil
+EnvironmentFile=%h/.config/pil/pil.env
+ExecStartPre=/usr/bin/curl --fail --silent --show-error http://127.0.0.1:3000/health
+ExecStart=/usr/bin/node %h/pil/dist/pipeline/cli.js
+TimeoutStartSec=15min
+UMask=0077
+
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectSystem=strict
+ProtectHome=read-only
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true

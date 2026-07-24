@@ -45,10 +45,13 @@ describe("PostgreSQL migration", () => {
     expect(tables.rows.map((row) => row.table_name)).toEqual([
       "agent_events",
       "audit_events",
+      "brief_deliveries",
       "brief_items",
       "briefs",
       "context_items",
+      "delivery_channels",
       "feedback_signals",
+      "pipeline_runs",
       "ranking_adjustments",
       "relevance_evaluations",
       "source_connections",
@@ -173,7 +176,8 @@ describe("PostgreSQL migration", () => {
           user_relevance_score, time_sensitivity_score, action_value_score,
           novelty_score, related_context_ids, reasons_json,
           matched_terms_json, scoring_version, judge_model,
-          prompt_version, judgement_json, retrieval_json
+          prompt_version, judgement_json, retrieval_json,
+          source_content_hash
         )
         VALUES (
           '77777777-7777-4777-8777-777777777777',
@@ -192,7 +196,8 @@ describe("PostgreSQL migration", () => {
           'test-judge',
           'relevance-judge-v1',
           '{"keep":true}'::JSONB,
-          '{"fusion":"rrf-k60"}'::JSONB
+          '{"fusion":"rrf-k60"}'::JSONB,
+          repeat('a', 64)
         )
       `,
       [userId],
@@ -204,7 +209,8 @@ describe("PostgreSQL migration", () => {
             id, user_id, source_item_id, score, importance_score,
             user_relevance_score, time_sensitivity_score, action_value_score,
             novelty_score, scoring_version, judge_model,
-            prompt_version, judgement_json, retrieval_json
+            prompt_version, judgement_json, retrieval_json,
+            source_content_hash
           )
           VALUES (
             '88888888-8888-4888-8888-888888888888',
@@ -220,7 +226,8 @@ describe("PostgreSQL migration", () => {
             'test-judge',
             'relevance-judge-v1',
             '{}'::JSONB,
-            '{}'::JSONB
+            '{}'::JSONB,
+            repeat('a', 64)
           )
         `,
         [userId],

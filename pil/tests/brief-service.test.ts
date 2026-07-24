@@ -127,6 +127,7 @@ async function fixture(withCandidate = true) {
         scoringVersion: RELEVANCE_SCORING_VERSION,
         judgeModel: "test-judge",
         promptVersion: "test-prompt",
+        sourceContentHash: sourceItem.contentHash,
         judgement,
         retrieval: {},
       },

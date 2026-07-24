@@ -16,6 +16,7 @@ async function config(): Promise<AdapterConfig> {
     baseUrl: "http://pil.test",
     userId: "11111111-1111-4111-8111-111111111111",
     token: null,
+    autoInject: true,
     stateDirectory,
     resolveTimeoutMs: 500,
     eventTimeoutMs: 500,
@@ -150,6 +151,29 @@ it("sends the configured bearer token to both adapter endpoints", async () => {
     "Bearer secret-token-that-is-at-least-32-chars",
     "Bearer secret-token-that-is-at-least-32-chars",
   ]);
+});
+
+it("does not resolve or inject context when automatic injection is disabled", async () => {
+  const fetchMock = vi.fn();
+  vi.stubGlobal("fetch", fetchMock);
+  const adapterConfig = {
+    ...(await config()),
+    autoInject: false,
+  };
+
+  const output = await handleRuntimeHook(
+    "codex",
+    {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "session-no-injection",
+      turn_id: "turn-no-injection",
+      prompt: "Review Copilot",
+    },
+    adapterConfig,
+  );
+
+  expect(output).toEqual({});
+  expect(fetchMock).not.toHaveBeenCalled();
 });
 
 describe("runtime event mapping", () => {
@@ -324,8 +348,26 @@ describe("runtime event mapping", () => {
   });
 
   it("fails open and retains queued events when PIL is unavailable", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
     const adapterConfig = await config();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) =>
+        String(input).includes("/agent-context/resolve")
+          ? new Response(JSON.stringify(resolution()), { status: 200 })
+          : new Response("{}", { status: 202 }),
+      ),
+    );
+    await handleRuntimeHook(
+      "codex",
+      {
+        hook_event_name: "UserPromptSubmit",
+        session_id: "session-offline",
+        turn_id: "turn-offline",
+        prompt: "Review Copilot",
+      },
+      adapterConfig,
+    );
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
     const output = await handleRuntimeHook(
       "codex",
       {

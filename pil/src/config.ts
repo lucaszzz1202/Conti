@@ -42,6 +42,15 @@ const envSchema = z.object({
     .max(168)
     .default(72),
   AGENT_ADAPTER_TOKEN: z.string().min(32).optional(),
+  SMTP_HOST: z.string().min(1).optional(),
+  SMTP_PORT: z.coerce.number().int().min(1).max(65_535).default(587),
+  SMTP_SECURE: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((value) => value === "true"),
+  SMTP_USER: z.string().min(1).optional(),
+  SMTP_PASSWORD: z.string().min(1).optional(),
+  SMTP_FROM: z.string().min(3).max(320).optional(),
 }).superRefine((value, context) => {
   if (
     (value.AI_GATEWAY_BASE_URL && !value.AI_GATEWAY_API_KEY) ||
@@ -58,6 +67,24 @@ const envSchema = z.object({
       code: "custom",
       path: ["EMBEDDING_DIMENSIONS"],
       message: "Current pgvector schema requires 1024 dimensions",
+    });
+  }
+  if (
+    (value.SMTP_HOST && !value.SMTP_FROM) ||
+    (!value.SMTP_HOST && value.SMTP_FROM)
+  ) {
+    context.addIssue({
+      code: "custom",
+      message: "SMTP_HOST and SMTP_FROM must be configured together",
+    });
+  }
+  if (
+    (value.SMTP_USER && !value.SMTP_PASSWORD) ||
+    (!value.SMTP_USER && value.SMTP_PASSWORD)
+  ) {
+    context.addIssue({
+      code: "custom",
+      message: "SMTP_USER and SMTP_PASSWORD must be configured together",
     });
   }
 });

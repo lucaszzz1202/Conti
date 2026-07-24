@@ -10,6 +10,7 @@ export interface AdapterConfig {
   baseUrl: string;
   userId: string;
   token: string | null;
+  autoInject: boolean;
   stateDirectory: string;
   resolveTimeoutMs: number;
   eventTimeoutMs: number;

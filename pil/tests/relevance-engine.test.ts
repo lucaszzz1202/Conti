@@ -44,11 +44,13 @@ class DeterministicEmbeddingProvider implements EmbeddingProvider {
 
 class DeterministicJudge implements RelevanceJudge {
   readonly model = "test-judge";
+  calls = 0;
 
   async judge(input: {
     sourceItem: SourceItem;
     candidates: HybridContextCandidate[];
   }): Promise<RelevanceJudgement> {
+    this.calls += 1;
     const candidate = input.candidates[0];
     if (!candidate || input.sourceItem.title.includes("Restaurant")) {
       return {
@@ -131,10 +133,11 @@ async function fixture() {
     },
   );
   const embeddingProvider = new DeterministicEmbeddingProvider();
+  const judge = new DeterministicJudge();
   const service = new HybridRelevanceService({
     repository,
     embeddingProvider,
-    judge: new DeterministicJudge(),
+    judge,
     judgeModel: "test-judge",
   });
   return {
@@ -143,6 +146,7 @@ async function fixture() {
     context,
     sourceItem: result.item,
     embeddingProvider,
+    judge,
     service,
   };
 }
@@ -191,6 +195,40 @@ describe("Hybrid relevance engine", () => {
       call.some((text) => text.includes("primary_goal")),
     );
     expect(contextEmbeddingCalls).toHaveLength(1);
+  });
+
+  it("does not invoke the judge for candidates below the pre-judge threshold", async () => {
+    const { repository, user, context, judge, service } = await fixture();
+    const connection = (await repository.listSourceConnections(user.id))[0];
+    expect(connection).toBeDefined();
+    const unrelated = await repository.upsertSourceItem(
+      user.id,
+      connection!.id,
+      {
+        externalId: "restaurant-1",
+        sourceUrl: "https://example.com/restaurant-1",
+        title: "Restaurant seasonal menu",
+        contentText: "A new dessert is available this weekend.",
+        author: null,
+        publishedAt: now,
+        fetchedAt: now,
+        contentHash: "b".repeat(64),
+        metadata: {},
+      },
+    );
+
+    const evaluation = await service.evaluateSourceItem(
+      user.id,
+      unrelated.item,
+      [context],
+      now,
+    );
+
+    expect(evaluation.score).toBe(0);
+    expect(judge.calls).toBe(0);
+    expect(evaluation.retrieval).toMatchObject({
+      novelty: { status: "prejudge-low-context-similarity" },
+    });
   });
 
   it("rejects model references and evidence outside retrieved candidates", () => {

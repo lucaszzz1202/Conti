@@ -242,6 +242,7 @@ export interface RelevanceEvaluation {
   scoringVersion: string;
   judgeModel: string;
   promptVersion: string;
+  sourceContentHash: string;
   judgement: RelevanceJudgement | Record<string, never>;
   retrieval: Record<string, unknown>;
   createdAt: Date;
@@ -261,6 +262,7 @@ export interface UpsertRelevanceEvaluationInput {
   scoringVersion: string;
   judgeModel: string;
   promptVersion: string;
+  sourceContentHash: string;
   judgement: RelevanceJudgement;
   retrieval: Record<string, unknown>;
 }
@@ -523,4 +525,46 @@ export interface RecordAgentEventResult {
   created: boolean;
   signals: FeedbackSignal[];
   adjustments: RankingAdjustment[];
+}
+
+export type DeliveryChannelType = "email";
+
+export interface DeliveryChannel {
+  id: string;
+  userId: string;
+  channelType: DeliveryChannelType;
+  destination: string;
+  scheduleLocalTime: string;
+  timezone: string;
+  minimumScore: number;
+  maxItems: number;
+  enabled: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface CreateDeliveryChannelInput {
+  channelType: DeliveryChannelType;
+  destination: string;
+  scheduleLocalTime: string;
+  timezone: string;
+  minimumScore: number;
+  maxItems: number;
+}
+
+export type BriefDeliveryStatus = "pending" | "sent" | "failed";
+
+export interface BriefDelivery {
+  id: string;
+  userId: string;
+  briefId: string;
+  channelId: string;
+  status: BriefDeliveryStatus;
+  attemptCount: number;
+  providerMessageId: string | null;
+  errorMessage: string | null;
+  lastAttemptAt: Date | null;
+  deliveredAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
 }

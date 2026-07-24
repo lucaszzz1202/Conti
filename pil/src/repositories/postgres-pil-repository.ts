@@ -132,6 +132,7 @@ interface RelevanceEvaluationRow {
   scoring_version: string;
   judge_model: string;
   prompt_version: string;
+  source_content_hash: string;
   judgement_json: RelevanceEvaluation["judgement"];
   retrieval_json: Record<string, unknown>;
   created_at: Date;
@@ -362,6 +363,7 @@ function mapRelevanceEvaluation(
     scoringVersion: row.scoring_version,
     judgeModel: row.judge_model,
     promptVersion: row.prompt_version,
+    sourceContentHash: row.source_content_hash,
     judgement: row.judgement_json,
     retrieval: row.retrieval_json,
     createdAt: row.created_at,
@@ -1907,13 +1909,13 @@ export class PostgresPilRepository implements PilRepository {
             user_relevance_score, time_sensitivity_score,
             action_value_score, novelty_score, related_context_ids,
             reasons_json, scoring_version, judge_model, prompt_version,
-            judgement_json, retrieval_json
+            judgement_json, retrieval_json, source_content_hash
           )
           VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9, $10,
             $11, $12, $13, $14,
-            $15, $16
+            $15, $16, $17
           )
           ON CONFLICT (user_id, source_item_id, scoring_version) DO UPDATE
           SET
@@ -1929,6 +1931,7 @@ export class PostgresPilRepository implements PilRepository {
             prompt_version = EXCLUDED.prompt_version,
             judgement_json = EXCLUDED.judgement_json,
             retrieval_json = EXCLUDED.retrieval_json,
+            source_content_hash = EXCLUDED.source_content_hash,
             updated_at = CURRENT_TIMESTAMP
           RETURNING *
         `,
@@ -1949,7 +1952,14 @@ export class PostgresPilRepository implements PilRepository {
           input.promptVersion,
           JSON.stringify(input.judgement),
           JSON.stringify(input.retrieval),
+          input.sourceContentHash,
         ],
+      );
+      const novelty = input.retrieval.novelty;
+      const judgeInvoked = !(
+        novelty &&
+        typeof novelty === "object" &&
+        "status" in novelty
       );
       await insertAudit(client, {
         userId,
@@ -1962,6 +1972,8 @@ export class PostgresPilRepository implements PilRepository {
           score: input.score,
           scoringVersion: input.scoringVersion,
           relatedContextIds: input.relatedContextIds,
+          sourceContentHash: input.sourceContentHash,
+          judgeInvoked,
         },
       });
       await client.query("COMMIT");

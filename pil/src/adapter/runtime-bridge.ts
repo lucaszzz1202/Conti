@@ -289,6 +289,17 @@ export async function handleRuntimeHook(
       );
     }
 
+    if (!config.autoInject) {
+      await store.writeSession({
+        ...state,
+        activeTaskId: null,
+        activeTraceIds: [],
+        updatedAt: new Date().toISOString(),
+      });
+      await flush(store, client);
+      return {};
+    }
+
     const resolution = await client.resolve({
       runtime,
       sessionId,
@@ -349,6 +360,7 @@ export async function handleRuntimeHook(
     eventName === "PostToolUse" ||
     eventName === "PostToolUseFailure"
   ) {
+    if (state.activeTraceIds.length === 0) return {};
     const explicitlyLinked = linkedTraceIds(
       input.tool_input,
       state.activeTraceIds,
@@ -389,6 +401,7 @@ export async function handleRuntimeHook(
   }
 
   if (eventName === "Stop") {
+    if (state.activeTraceIds.length === 0) return {};
     await store.enqueue(
       event({
         runtime,
@@ -408,6 +421,10 @@ export async function handleRuntimeHook(
   }
 
   if (eventName === "SessionEnd") {
+    if (state.activeTraceIds.length === 0) {
+      await flush(store, client);
+      return {};
+    }
     await store.enqueue(
       event({
         runtime,

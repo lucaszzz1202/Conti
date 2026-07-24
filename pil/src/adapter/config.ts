@@ -6,6 +6,7 @@ interface FileConfig {
   baseUrl?: unknown;
   userId?: unknown;
   token?: unknown;
+  autoInject?: unknown;
   stateDirectory?: unknown;
   resolveTimeoutMs?: unknown;
   eventTimeoutMs?: unknown;
@@ -57,6 +58,12 @@ function integer(
     : fallback;
 }
 
+function boolean(value: unknown, fallback: boolean): boolean {
+  if (value === true || value === "true") return true;
+  if (value === false || value === "false") return false;
+  return fallback;
+}
+
 export async function loadAdapterConfig(
   cwd: string,
 ): Promise<AdapterConfig | null> {
@@ -99,6 +106,10 @@ export async function loadAdapterConfig(
     baseUrl: normalizedBaseUrl,
     userId,
     token,
+    autoInject: boolean(
+      process.env.PIL_AUTO_INJECT ?? file.autoInject,
+      false,
+    ),
     stateDirectory: resolve(configDirectory, configuredStateDirectory),
     resolveTimeoutMs: integer(
       process.env.PIL_RESOLVE_TIMEOUT_MS ?? file.resolveTimeoutMs,

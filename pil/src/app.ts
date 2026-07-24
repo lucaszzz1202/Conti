@@ -28,6 +28,7 @@ import type { FeedSource } from "./services/feed-source.js";
 import type { BriefService } from "./services/brief-service.js";
 import type { AgentHookService } from "./services/agent-hook-service.js";
 import type { AgentContextService } from "./services/agent-context-service.js";
+import type { BriefDeliveryService } from "./services/brief-delivery-service.js";
 import {
   type RelevanceService,
 } from "./services/relevance-engine.js";
@@ -96,6 +97,22 @@ const sourceConnectionParamsSchema = z.object({
 const briefParamsSchema = z.object({
   userId: uuidSchema,
   briefDate: briefDateSchema,
+});
+const deliveryChannelParamsSchema = z.object({
+  userId: uuidSchema,
+  channelId: uuidSchema,
+});
+
+const createDeliveryChannelSchema = z.object({
+  channelType: z.literal("email").default("email"),
+  destination: z.email().max(320),
+  scheduleLocalTime: z
+    .string()
+    .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+    .default("08:00"),
+  timezone: z.string().min(1).max(64).optional(),
+  minimumScore: z.number().min(0).max(1).default(0.65),
+  maxItems: z.number().int().min(1).max(5).default(3),
 });
 
 const createSourceConnectionSchema = z.object({
@@ -208,6 +225,7 @@ export interface BuildAppOptions {
   briefService?: BriefService;
   agentHookService?: AgentHookService;
   agentContextService?: AgentContextService;
+  briefDeliveryService?: BriefDeliveryService;
   agentAdapterToken?: string;
   logger?: boolean;
 }
@@ -248,6 +266,15 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       );
     }
     return options.agentContextService;
+  };
+
+  const requireBriefDeliveryService = (): BriefDeliveryService => {
+    if (!options.briefDeliveryService) {
+      throw new ServiceUnavailableError(
+        "Brief delivery service is not configured",
+      );
+    }
+    return options.briefDeliveryService;
   };
 
   const assertAgentAdapterAuthorized = (
@@ -528,6 +555,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
           lastModified: connection.lastModified,
         });
         const counts = { created: 0, updated: 0, unchanged: 0 };
+        const changedItemIds: string[] = [];
         for (const item of fetched.items) {
           const result = await repository.upsertSourceItem(
             userId,
@@ -535,6 +563,9 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
             item,
           );
           counts[result.status] += 1;
+          if (result.status !== "unchanged") {
+            changedItemIds.push(result.item.id);
+          }
         }
         const syncedAt = new Date();
         const updatedConnection = await repository.completeSourceSync(
@@ -555,6 +586,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
             connection: updatedConnection,
             received: fetched.items.length,
             ...counts,
+            changedItemIds,
             notModified: fetched.notModified,
           },
         };
@@ -764,6 +796,83 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       data: await requireBriefService().getByDate(userId, briefDate),
     };
   });
+
+  app.post(
+    "/v1/users/:userId/delivery-channels",
+    async (request, reply) => {
+      const { userId } = userParamsSchema.parse(request.params);
+      const user = await repository.getUser(userId);
+      if (!user) throw new NotFoundError("User not found");
+      const input = createDeliveryChannelSchema.parse(request.body);
+      const channel = await requireBriefDeliveryService().createChannel(
+        userId,
+        {
+          channelType: input.channelType,
+          destination: input.destination,
+          scheduleLocalTime: input.scheduleLocalTime,
+          timezone: input.timezone ?? user.timezone,
+          minimumScore: input.minimumScore,
+          maxItems: input.maxItems,
+        },
+        getActor(request),
+      );
+      return reply.code(201).send({ data: channel });
+    },
+  );
+
+  app.get("/v1/users/:userId/delivery-channels", async (request) => {
+    const { userId } = userParamsSchema.parse(request.params);
+    await assertUserExists(repository, userId);
+    return {
+      data: await requireBriefDeliveryService().listChannels(userId),
+    };
+  });
+
+  app.delete(
+    "/v1/users/:userId/delivery-channels/:channelId",
+    async (request) => {
+      const { userId, channelId } = deliveryChannelParamsSchema.parse(
+        request.params,
+      );
+      await assertUserExists(repository, userId);
+      return {
+        data: await requireBriefDeliveryService().disableChannel(
+          userId,
+          channelId,
+          getActor(request),
+        ),
+      };
+    },
+  );
+
+  app.get("/v1/users/:userId/brief-deliveries", async (request) => {
+    const { userId } = userParamsSchema.parse(request.params);
+    await assertUserExists(repository, userId);
+    const { limit } = z
+      .object({
+        limit: z.coerce.number().int().min(1).max(200).default(50),
+      })
+      .parse(request.query);
+    return {
+      data: await requireBriefDeliveryService().listDeliveries(
+        userId,
+        limit,
+      ),
+    };
+  });
+
+  app.post(
+    "/v1/users/:userId/briefs/:briefDate/deliver",
+    async (request) => {
+      const { userId, briefDate } = briefParamsSchema.parse(request.params);
+      const user = await repository.getUser(userId);
+      if (!user) throw new NotFoundError("User not found");
+      const brief = await requireBriefService().getByDate(userId, briefDate);
+      return {
+        data: await requireBriefDeliveryService().deliverDue(user, brief),
+      };
+    },
+  );
 
   app.post(
     "/v1/users/:userId/agent-context/resolve",

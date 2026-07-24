@@ -124,6 +124,7 @@ class StubRelevanceService implements RelevanceService {
       scoringVersion: this.scoringVersion,
       judgeModel: "stub-judge",
       promptVersion: "relevance-judge-v1",
+      sourceContentHash: item.contentHash,
       judgement,
       retrieval: {
         embeddingModel: "stub-embedding",
@@ -191,6 +192,7 @@ describe("Source API", () => {
       updated: 0,
       unchanged: 0,
     });
+    expect(firstSync.json().data.changedItemIds).toHaveLength(2);
 
     const secondSync = await app.inject({
       method: "POST",
@@ -201,6 +203,7 @@ describe("Source API", () => {
       created: 0,
       updated: 0,
       unchanged: 2,
+      changedItemIds: [],
     });
 
     feedSource.contentVersion = 2;
@@ -214,6 +217,7 @@ describe("Source API", () => {
       updated: 1,
       unchanged: 1,
     });
+    expect(thirdSync.json().data.changedItemIds).toHaveLength(1);
 
     const itemsResponse = await app.inject({
       method: "GET",

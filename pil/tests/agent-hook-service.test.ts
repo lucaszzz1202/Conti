@@ -96,6 +96,7 @@ async function fixture() {
       scoringVersion: RELEVANCE_SCORING_VERSION,
       judgeModel: "test",
       promptVersion: "test",
+      sourceContentHash: sourceItem.contentHash,
       judgement,
       retrieval: {},
     },

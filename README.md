@@ -19,8 +19,9 @@ Sprint 1 已完成 User Context 核心，Sprint 2 已开始真实信息源接入
 - 结构化模型判定、可反查证据与历史 Novelty
 - 同日幂等、来源可追溯的 Daily Intelligence Brief
 - 无 UI 的 Agent Hook 反馈事件、可审计信号与有界排序调整
-- Claude Code 与 Codex 的任务级静默 Context Adapter
+- Claude Code 与 Codex 的可选任务级 Context Adapter（默认关闭注入）
 - dev-server 用户级常驻服务、本机自动 SSH Tunnel 与 Adapter Bearer 鉴权
+- 用户配置的 Email Brief 渠道、两小时增量 Pipeline 与 Token 预算熔断
 
 后端代码和启动说明位于 [`pil/`](./pil/)。
 
@@ -40,7 +41,8 @@ RSS / Atom Source Connection
 → 结构化 Judge 与证据校验
 → 版本化 Relevance Evaluation
 → Daily Brief 选材、生成与持久化
-→ Agent Hook 观察与显式/高置信反馈
+→ 用户配置渠道投递（首个渠道为 Email）
+→ 可选 Agent Hook 观察与显式/高置信反馈
 → Context + Source 范围内的可逆排序调整
 → Claude Code / Codex Runtime Adapter
 ```

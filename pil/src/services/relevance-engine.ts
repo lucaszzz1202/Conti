@@ -16,6 +16,8 @@ import type {
 export const RELEVANCE_SCORING_VERSION = "hybrid-rrf-judge-v1";
 export const RELEVANCE_PROMPT_VERSION = "relevance-judge-v1";
 const MINIMUM_USER_RELEVANCE = 0.45;
+const MINIMUM_JUDGE_VECTOR_SIMILARITY = 0.3;
+const MINIMUM_JUDGE_LEXICAL_SIMILARITY = 0.04;
 
 function roundScore(value: number): number {
   return Math.round(Math.max(0, Math.min(1, value)) * 10_000) / 10_000;
@@ -206,6 +208,20 @@ export class HybridRelevanceService implements RelevanceService {
       this.embeddingProvider.model,
       contentHash(text),
     );
+    const shouldJudge = result.candidates.some(
+      (candidate) =>
+        (candidate.vectorSimilarity ?? 0) >=
+          MINIMUM_JUDGE_VECTOR_SIMILARITY ||
+        (candidate.lexicalSimilarity ?? 0) >=
+          MINIMUM_JUDGE_LEXICAL_SIMILARITY,
+    );
+    if (!shouldJudge) {
+      return this.droppedEvaluation(
+        item,
+        result.candidates,
+        "prejudge-low-context-similarity",
+      );
+    }
     const nearest = await this.repository.findNearestPriorSourceItem(
       userId,
       item,
@@ -241,6 +257,7 @@ export class HybridRelevanceService implements RelevanceService {
       scoringVersion: this.scoringVersion,
       judgeModel: this.judgeModel,
       promptVersion: RELEVANCE_PROMPT_VERSION,
+      sourceContentHash: item.contentHash,
       judgement,
       retrieval: {
         embeddingModel: this.embeddingProvider.model,
@@ -270,6 +287,7 @@ export class HybridRelevanceService implements RelevanceService {
   private droppedEvaluation(
     item: SourceItem,
     candidates: HybridContextCandidate[],
+    status = "not-computed-no-context-candidate",
   ): UpsertRelevanceEvaluationInput {
     const judgement: RelevanceJudgement = {
       keep: false,
@@ -295,6 +313,7 @@ export class HybridRelevanceService implements RelevanceService {
       scoringVersion: this.scoringVersion,
       judgeModel: this.judgeModel,
       promptVersion: RELEVANCE_PROMPT_VERSION,
+      sourceContentHash: item.contentHash,
       judgement,
       retrieval: {
         embeddingModel: this.embeddingProvider.model,
@@ -304,7 +323,7 @@ export class HybridRelevanceService implements RelevanceService {
           contextItemId: candidate.contextItemId,
           rrfScore: roundScore(candidate.score),
         })),
-        novelty: { status: "not-computed-no-context-candidate" },
+        novelty: { status },
       },
     };
   }

@@ -15,6 +15,9 @@ Personal Intelligence Layer 的可运行后端，当前实现 User Context 与 R
 - 结构化模型判定、原文证据、不确定性和版本化 Relevance Evaluation
 - 基于历史 Source Item 向量近邻的 Novelty 计算
 - 同日幂等、逐条可追溯的 Daily Intelligence Brief
+- 无 UI、批量幂等的 Agent Hook 事件接入
+- 原始事件、派生反馈信号和排序影响分层存储
+- 仅由显式反馈或成功行动产生的有界、可过期排序调整
 - PostgreSQL 数据约束与迁移校验
 
 ## 本地启动
@@ -72,6 +75,7 @@ curl http://127.0.0.1:3000/health
 | `POST` | `/v1/users/:userId/briefs/generate` | 生成指定日期或今日 Brief |
 | `GET` | `/v1/users/:userId/briefs/today` | 查询用户时区内的今日 Brief |
 | `GET` | `/v1/users/:userId/briefs/:briefDate` | 按日期查询 Brief |
+| `POST` | `/v1/users/:userId/agent-events` | 批量记录 Agent Hook 事件并派生可信反馈 |
 | `GET` | `/v1/users/:userId/audit-events` | 查询审计记录 |
 
 写请求可以通过请求头标记操作者：
@@ -196,6 +200,56 @@ curl -X POST http://127.0.0.1:3000/v1/users/<user-id>/briefs/generate \
   -d '{"briefDate":"2026-07-23","itemLimit":5}'
 ```
 
+## Agent Hook Feedback
+
+PIL 不要求用户进入产品 UI，也不在 Agent TUI 中插入按钮。Agent Runtime 在已有
+生命周期中异步批量发送以下事件：
+
+```text
+on_context_injected
+after_turn
+after_tool_call
+on_task_completed
+```
+
+每条 Brief Item 带有服务端生成的隐藏 `traceId`。当运行时把某条 Brief 注入上下文、
+用户明确评价它，或 Agent 根据其建议完成行动时，Hook 将对应 `traceId` 带回：
+
+```bash
+curl -X POST http://127.0.0.1:3000/v1/users/<user-id>/agent-events \
+  -H 'content-type: application/json' \
+  -H 'x-actor-type: agent' \
+  -H 'x-actor-id: <runtime-id>' \
+  -d '{
+    "events": [{
+      "hookType": "after_turn",
+      "traceIds": ["<brief-item-trace-id>"],
+      "sessionId": "<session-id>",
+      "taskId": "<task-id>",
+      "idempotencyKey": "<stable-event-id>",
+      "observedAt": "2026-07-24T02:00:00Z",
+      "relation": "explicit_feedback",
+      "explicitSignal": "irrelevant",
+      "evidenceQuote": "这条和我当前目标无关",
+      "confidence": 1,
+      "metadata": {},
+      "hookVersion": "agent-runtime-v1"
+    }]
+  }'
+```
+
+安全边界：
+
+- `idempotencyKey` 在用户范围内唯一，重试不会重复学习。
+- 仅显式的 `useful / irrelevant / already_known / duplicate`，以及可追溯建议行动的
+  `success` 会直接影响排序。
+- Context 注入、普通对话和失败行动等弱行为只记录，不推断用户偏好。
+- `correction` 与 `mute_requested` 先进入候选信号，不自动修改 Context 或过滤规则。
+- 单条调整按置信度缩放、30 天过期；候选合计影响限制在 `[-0.25, +0.25]`，且只作用
+  于原 Brief 关联的 Context 与 Source Connection。
+- 原始 `agent_events`、派生 `feedback_signals`、实际 `ranking_adjustments` 分开保存，
+  可以解释每次排序变化来自哪条反馈。
+
 ## 质量检查
 
 ```bash
@@ -205,8 +259,8 @@ npm run build
 ```
 
 测试包含 API 生命周期、用户数据隔离、时间范围校验、RSS/Atom 解析、重复同步、
-私网地址保护、Context 有效期、相关性评分与幂等重算，以及真实 PostgreSQL
-语法兼容的数据迁移测试。
+私网地址保护、Context 有效期、相关性评分与幂等重算、Hook 校验与反馈规则，以及
+真实 PostgreSQL 语法兼容的数据迁移测试。
 
 配置网关环境变量后，可显式运行真实模型质量门槛：
 

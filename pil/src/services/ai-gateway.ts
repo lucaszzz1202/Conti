@@ -367,9 +367,12 @@ export class OpenAiCompatibleGateway
     candidates: BriefCandidate[];
     itemLimit: number;
   }): Promise<GeneratedBriefDraft> {
-    const candidates = input.candidates.map(({ evaluation, sourceItem }) => ({
+    const candidates = input.candidates.map(
+      ({ evaluation, sourceItem, effectiveScore, rankingAdjustment }) => ({
       relevanceEvaluationId: evaluation.id,
-      score: evaluation.score,
+      baseScore: evaluation.score,
+      effectiveScore,
+      rankingAdjustment,
       source: {
         title: sourceItem.title,
         content: sourceItem.contentText.slice(0, 8_000),
@@ -391,7 +394,8 @@ export class OpenAiCompatibleGateway
         timeSensitivityScore: evaluation.timeSensitivityScore,
         noveltyScore: evaluation.noveltyScore,
       },
-    }));
+      }),
+    );
     let response: z.infer<typeof chatResponseSchema>;
     try {
       response = chatResponseSchema.parse(

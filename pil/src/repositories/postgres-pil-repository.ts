@@ -7,6 +7,8 @@ import {
 } from "../domain/errors.js";
 import type {
   Actor,
+  AgentEvent,
+  AgentHookEventInput,
   ApprovalStatus,
   AuditEvent,
   BeginBriefGenerationInput,
@@ -21,8 +23,11 @@ import type {
   CreateContextItemInput,
   CreateSourceConnectionInput,
   CreateUserInput,
+  DerivedFeedbackSignalInput,
   EmbeddingState,
+  FeedbackSignal,
   HybridContextCandidate,
+  HookTraceContext,
   NearestSourceItem,
   RelevanceEvaluation,
   RelevanceEvaluationFilters,
@@ -34,6 +39,8 @@ import type {
   UpsertSourceItemInput,
   UpdateContextItemInput,
   User,
+  RankingAdjustment,
+  RecordAgentEventResult,
 } from "../domain/types.js";
 import type { PilRepository } from "./pil-repository.js";
 
@@ -156,6 +163,7 @@ interface BriefRow {
 
 interface BriefItemRow {
   id: string;
+  trace_id: string;
   user_id: string;
   brief_id: string;
   source_item_id: string;
@@ -171,7 +179,73 @@ interface BriefItemRow {
   created_at: Date;
 }
 
+interface AgentEventRow {
+  id: string;
+  user_id: string;
+  hook_type: AgentEvent["hookType"];
+  trace_ids: string[];
+  session_id: string;
+  task_id: string;
+  idempotency_key: string;
+  observed_at: Date;
+  relation: AgentEvent["relation"];
+  outcome: AgentEvent["outcome"];
+  explicit_signal: AgentEvent["explicitSignal"];
+  evidence_quote: string | null;
+  confidence: string | number;
+  metadata_json: Record<string, unknown>;
+  hook_version: string;
+  created_at: Date;
+}
+
+interface FeedbackSignalRow {
+  id: string;
+  user_id: string;
+  agent_event_id: string;
+  brief_item_id: string;
+  signal_type: FeedbackSignal["signalType"];
+  dimension: FeedbackSignal["dimension"];
+  explicitness: FeedbackSignal["explicitness"];
+  confidence: string | number;
+  application_status: FeedbackSignal["applicationStatus"];
+  evidence_json: Record<string, unknown>;
+  derivation_version: string;
+  created_at: Date;
+}
+
+interface RankingAdjustmentRow {
+  id: string;
+  user_id: string;
+  feedback_signal_id: string;
+  brief_item_id: string;
+  context_item_id: string | null;
+  source_connection_id: string | null;
+  dimension: RankingAdjustment["dimension"];
+  delta: string | number;
+  adjustment_version: string;
+  expires_at: Date;
+  created_at: Date;
+}
+
 interface BriefCandidateRow extends RelevanceEvaluationRow {
+  effective_score: string | number;
+  ranking_adjustment: string | number;
+  source_connection_id: string;
+  source_external_id: string;
+  source_type: SourceItem["sourceType"];
+  source_url: string;
+  source_title: string;
+  source_content_text: string;
+  source_author: string | null;
+  source_published_at: Date | null;
+  source_fetched_at: Date;
+  source_content_hash: string;
+  source_metadata_json: Record<string, unknown>;
+  source_created_at: Date;
+  source_updated_at: Date;
+}
+
+interface HookTraceContextRow extends BriefItemRow {
   source_connection_id: string;
   source_external_id: string;
   source_type: SourceItem["sourceType"];
@@ -298,6 +372,7 @@ function mapRelevanceEvaluation(
 function mapBriefItem(row: BriefItemRow): BriefItem {
   return {
     id: row.id,
+    traceId: row.trace_id,
     userId: row.user_id,
     briefId: row.brief_id,
     sourceItemId: row.source_item_id,
@@ -310,6 +385,62 @@ function mapBriefItem(row: BriefItemRow): BriefItem {
     relatedContextIds: row.related_context_ids,
     citations: row.citations_json,
     uncertainty: Number(row.uncertainty),
+    createdAt: row.created_at,
+  };
+}
+
+function mapAgentEvent(row: AgentEventRow): AgentEvent {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    hookType: row.hook_type,
+    traceIds: row.trace_ids,
+    sessionId: row.session_id,
+    taskId: row.task_id,
+    idempotencyKey: row.idempotency_key,
+    observedAt: row.observed_at,
+    relation: row.relation,
+    outcome: row.outcome,
+    explicitSignal: row.explicit_signal,
+    evidenceQuote: row.evidence_quote,
+    confidence: Number(row.confidence),
+    metadata: row.metadata_json,
+    hookVersion: row.hook_version,
+    createdAt: row.created_at,
+  };
+}
+
+function mapFeedbackSignal(row: FeedbackSignalRow): FeedbackSignal {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    agentEventId: row.agent_event_id,
+    briefItemId: row.brief_item_id,
+    signalType: row.signal_type,
+    dimension: row.dimension,
+    explicitness: row.explicitness,
+    confidence: Number(row.confidence),
+    applicationStatus: row.application_status,
+    evidence: row.evidence_json,
+    derivationVersion: row.derivation_version,
+    createdAt: row.created_at,
+  };
+}
+
+function mapRankingAdjustment(
+  row: RankingAdjustmentRow,
+): RankingAdjustment {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    feedbackSignalId: row.feedback_signal_id,
+    briefItemId: row.brief_item_id,
+    contextItemId: row.context_item_id,
+    sourceConnectionId: row.source_connection_id,
+    dimension: row.dimension,
+    delta: Number(row.delta),
+    adjustmentVersion: row.adjustment_version,
+    expiresAt: row.expires_at,
     createdAt: row.created_at,
   };
 }
@@ -1200,7 +1331,7 @@ export class PostgresPilRepository implements PilRepository {
   ): Promise<BriefCandidate[]> {
     const result = await this.pool.query<BriefCandidateRow>(
       `
-        WITH candidate_rows AS (
+        WITH scored_rows AS (
           SELECT
             e.*,
             s.connection_id AS source_connection_id,
@@ -1216,17 +1347,35 @@ export class PostgresPilRepository implements PilRepository {
             s.metadata_json AS source_metadata_json,
             s.created_at AS source_created_at,
             s.updated_at AS source_updated_at,
-            ROW_NUMBER() OVER (
-              PARTITION BY s.content_hash
-              ORDER BY e.score DESC, e.updated_at DESC
-            ) AS duplicate_rank
+            GREATEST(
+              0,
+              LEAST(1, e.score + COALESCE(adjustment.delta, 0))
+            ) AS effective_score,
+            COALESCE(adjustment.delta, 0) AS ranking_adjustment
           FROM relevance_evaluations e
           JOIN source_items s
             ON s.user_id = e.user_id
            AND s.id = e.source_item_id
+          LEFT JOIN LATERAL (
+            SELECT GREATEST(
+              -0.25,
+              LEAST(0.25, COALESCE(SUM(ra.delta), 0))
+            ) AS delta
+            FROM ranking_adjustments ra
+            WHERE ra.user_id = e.user_id
+              AND ra.expires_at > CURRENT_TIMESTAMP
+              AND (
+                ra.context_item_id IS NULL
+                OR ra.context_item_id = ANY(e.related_context_ids)
+              )
+              AND (
+                ra.source_connection_id IS NULL
+                OR ra.source_connection_id = s.connection_id
+              )
+          ) adjustment ON TRUE
           WHERE e.user_id = $1
             AND e.scoring_version = $5
-            AND e.score >= $6
+            AND e.score >= GREATEST(0, $6 - 0.25)
             AND e.user_relevance_score >= 0.45
             AND e.related_context_ids <> '{}'
             AND e.judgement_json ->> 'keep' = 'true'
@@ -1237,11 +1386,20 @@ export class PostgresPilRepository implements PilRepository {
                   (($2::DATE + INTERVAL '1 day') AT TIME ZONE $3)
                   - ($4 * INTERVAL '1 hour')
                 )
+        ),
+        candidate_rows AS (
+          SELECT
+            scored_rows.*,
+            ROW_NUMBER() OVER (
+              PARTITION BY source_content_hash
+              ORDER BY effective_score DESC, updated_at DESC
+            ) AS duplicate_rank
+          FROM scored_rows
         )
         SELECT *
         FROM candidate_rows
-        WHERE duplicate_rank = 1
-        ORDER BY score DESC, source_published_at DESC NULLS LAST
+        WHERE duplicate_rank = 1 AND effective_score >= $6
+        ORDER BY effective_score DESC, source_published_at DESC NULLS LAST
         LIMIT $7
       `,
       [
@@ -1254,26 +1412,33 @@ export class PostgresPilRepository implements PilRepository {
         limit,
       ],
     );
-    return result.rows.map((row) => ({
-      evaluation: mapRelevanceEvaluation(row),
-      sourceItem: mapSourceItem({
-        id: row.source_item_id,
-        user_id: row.user_id,
-        connection_id: row.source_connection_id,
-        external_id: row.source_external_id,
-        source_type: row.source_type,
-        source_url: row.source_url,
-        title: row.source_title,
-        content_text: row.source_content_text,
-        author: row.source_author,
-        published_at: row.source_published_at,
-        fetched_at: row.source_fetched_at,
-        content_hash: row.source_content_hash,
-        metadata_json: row.source_metadata_json,
-        created_at: row.source_created_at,
-        updated_at: row.source_updated_at,
-      }),
-    }));
+    return result.rows.map((row) => {
+      const baseScore = Number(row.score);
+      const effectiveScore = Number(row.effective_score);
+      return {
+        evaluation: mapRelevanceEvaluation(row),
+        baseScore,
+        effectiveScore,
+        rankingAdjustment: Number(row.ranking_adjustment),
+        sourceItem: mapSourceItem({
+          id: row.source_item_id,
+          user_id: row.user_id,
+          connection_id: row.source_connection_id,
+          external_id: row.source_external_id,
+          source_type: row.source_type,
+          source_url: row.source_url,
+          title: row.source_title,
+          content_text: row.source_content_text,
+          author: row.source_author,
+          published_at: row.source_published_at,
+          fetched_at: row.source_fetched_at,
+          content_hash: row.source_content_hash,
+          metadata_json: row.source_metadata_json,
+          created_at: row.source_created_at,
+          updated_at: row.source_updated_at,
+        }),
+      };
+    });
   }
 
   async getBriefByDate(
@@ -1413,21 +1578,22 @@ export class PostgresPilRepository implements PilRepository {
         const result = await client.query<BriefItemRow>(
           `
             INSERT INTO brief_items (
-              id, user_id, brief_id, source_item_id,
+              id, trace_id, user_id, brief_id, source_item_id,
               relevance_evaluation_id, rank, what_happened,
               why_it_matters, impact_type, suggested_action,
               related_context_ids, citations_json, uncertainty
             )
             VALUES (
-              $1, $2, $3, $4,
-              $5, $6, $7,
-              $8, $9, $10,
-              $11, $12, $13
+              $1, $2, $3, $4, $5,
+              $6, $7, $8,
+              $9, $10, $11,
+              $12, $13, $14
             )
             RETURNING *
           `,
           [
             randomUUID(),
+            item.traceId,
             userId,
             briefId,
             item.sourceItemId,
@@ -1481,6 +1647,238 @@ export class PostgresPilRepository implements PilRepository {
       `,
       [userId, briefId, message.slice(0, 2_000)],
     );
+  }
+
+  async getHookTraceContexts(
+    userId: string,
+    traceIds: string[],
+  ): Promise<HookTraceContext[]> {
+    if (traceIds.length === 0) return [];
+    const result = await this.pool.query<HookTraceContextRow>(
+      `
+        SELECT
+          bi.*,
+          s.connection_id AS source_connection_id,
+          s.external_id AS source_external_id,
+          s.source_type,
+          s.source_url,
+          s.title AS source_title,
+          s.content_text AS source_content_text,
+          s.author AS source_author,
+          s.published_at AS source_published_at,
+          s.fetched_at AS source_fetched_at,
+          s.content_hash AS source_content_hash,
+          s.metadata_json AS source_metadata_json,
+          s.created_at AS source_created_at,
+          s.updated_at AS source_updated_at
+        FROM brief_items bi
+        JOIN source_items s
+          ON s.user_id = bi.user_id
+         AND s.id = bi.source_item_id
+        WHERE bi.user_id = $1
+          AND bi.trace_id = ANY($2::UUID[])
+      `,
+      [userId, traceIds],
+    );
+    return result.rows.map((row) => ({
+      briefItem: mapBriefItem(row),
+      sourceItem: mapSourceItem({
+        id: row.source_item_id,
+        user_id: row.user_id,
+        connection_id: row.source_connection_id,
+        external_id: row.source_external_id,
+        source_type: row.source_type,
+        source_url: row.source_url,
+        title: row.source_title,
+        content_text: row.source_content_text,
+        author: row.source_author,
+        published_at: row.source_published_at,
+        fetched_at: row.source_fetched_at,
+        content_hash: row.source_content_hash,
+        metadata_json: row.source_metadata_json,
+        created_at: row.source_created_at,
+        updated_at: row.source_updated_at,
+      }),
+    }));
+  }
+
+  async recordAgentEvent(
+    userId: string,
+    input: AgentHookEventInput,
+    derivedSignals: DerivedFeedbackSignalInput[],
+    actor: Actor,
+  ): Promise<RecordAgentEventResult> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const inserted = await client.query<AgentEventRow>(
+        `
+          INSERT INTO agent_events (
+            id, user_id, hook_type, trace_ids, session_id, task_id,
+            idempotency_key, observed_at, relation, outcome,
+            explicit_signal, evidence_quote, confidence, metadata_json,
+            hook_version
+          )
+          VALUES (
+            $1, $2, $3, $4, $5, $6,
+            $7, $8, $9, $10,
+            $11, $12, $13, $14,
+            $15
+          )
+          ON CONFLICT (user_id, idempotency_key) DO NOTHING
+          RETURNING *
+        `,
+        [
+          randomUUID(),
+          userId,
+          input.hookType,
+          input.traceIds,
+          input.sessionId,
+          input.taskId,
+          input.idempotencyKey,
+          input.observedAt,
+          input.relation,
+          input.outcome,
+          input.explicitSignal,
+          input.evidenceQuote,
+          input.confidence,
+          JSON.stringify(input.metadata),
+          input.hookVersion,
+        ],
+      );
+      let eventRow = inserted.rows[0];
+      if (!eventRow) {
+        const existing = await client.query<AgentEventRow>(
+          `
+            SELECT *
+            FROM agent_events
+            WHERE user_id = $1 AND idempotency_key = $2
+          `,
+          [userId, input.idempotencyKey],
+        );
+        eventRow = existing.rows[0];
+        if (!eventRow) {
+          throw new ConflictError("Agent event idempotency conflict");
+        }
+        const signals = await client.query<FeedbackSignalRow>(
+          "SELECT * FROM feedback_signals WHERE agent_event_id = $1",
+          [eventRow.id],
+        );
+        const adjustments = await client.query<RankingAdjustmentRow>(
+          `
+            SELECT ra.*
+            FROM ranking_adjustments ra
+            JOIN feedback_signals fs ON fs.id = ra.feedback_signal_id
+            WHERE fs.agent_event_id = $1
+          `,
+          [eventRow.id],
+        );
+        await client.query("COMMIT");
+        return {
+          event: mapAgentEvent(eventRow),
+          created: false,
+          signals: signals.rows.map(mapFeedbackSignal),
+          adjustments: adjustments.rows.map(mapRankingAdjustment),
+        };
+      }
+
+      const signals: FeedbackSignal[] = [];
+      const adjustments: RankingAdjustment[] = [];
+      for (const derived of derivedSignals) {
+        const signalId = randomUUID();
+        const signalResult = await client.query<FeedbackSignalRow>(
+          `
+            INSERT INTO feedback_signals (
+              id, user_id, agent_event_id, brief_item_id, signal_type,
+              dimension, explicitness, confidence, application_status,
+              evidence_json, derivation_version
+            )
+            VALUES (
+              $1, $2, $3, $4, $5,
+              $6, $7, $8, $9,
+              $10, $11
+            )
+            RETURNING *
+          `,
+          [
+            signalId,
+            userId,
+            eventRow.id,
+            derived.briefItemId,
+            derived.signalType,
+            derived.dimension,
+            derived.explicitness,
+            derived.confidence,
+            derived.applicationStatus,
+            JSON.stringify(derived.evidence),
+            derived.derivationVersion,
+          ],
+        );
+        signals.push(
+          mapFeedbackSignal(signalResult.rows[0] as FeedbackSignalRow),
+        );
+        for (const adjustment of derived.adjustments) {
+          const adjustmentResult = await client.query<RankingAdjustmentRow>(
+            `
+              INSERT INTO ranking_adjustments (
+                id, user_id, feedback_signal_id, brief_item_id,
+                context_item_id, source_connection_id, dimension,
+                delta, adjustment_version, expires_at
+              )
+              VALUES (
+                $1, $2, $3, $4,
+                $5, $6, $7,
+                $8, $9, $10
+              )
+              RETURNING *
+            `,
+            [
+              randomUUID(),
+              userId,
+              signalId,
+              derived.briefItemId,
+              adjustment.contextItemId,
+              adjustment.sourceConnectionId,
+              adjustment.dimension,
+              adjustment.delta,
+              adjustment.adjustmentVersion,
+              adjustment.expiresAt,
+            ],
+          );
+          adjustments.push(
+            mapRankingAdjustment(
+              adjustmentResult.rows[0] as RankingAdjustmentRow,
+            ),
+          );
+        }
+      }
+      await insertAudit(client, {
+        userId,
+        actor,
+        action: "create",
+        resourceType: "agent_event",
+        resourceId: eventRow.id,
+        detail: {
+          hookType: input.hookType,
+          taskId: input.taskId,
+          traceIds: input.traceIds,
+          signalCount: signals.length,
+          adjustmentCount: adjustments.length,
+        },
+      });
+      await client.query("COMMIT");
+      return {
+        event: mapAgentEvent(eventRow),
+        created: true,
+        signals,
+        adjustments,
+      };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async upsertRelevanceEvaluation(

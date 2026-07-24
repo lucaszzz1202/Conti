@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   ConflictError,
   NotFoundError,
@@ -181,6 +182,7 @@ export class DailyBriefService implements BriefService {
           minimumScore,
         },
         items: selected.map(({ item, candidate }, index) => ({
+          traceId: randomUUID(),
           sourceItemId: candidate.sourceItem.id,
           relevanceEvaluationId: candidate.evaluation.id,
           rank: index + 1,

@@ -18,6 +18,7 @@ Sprint 1 已完成 User Context 核心，Sprint 2 已开始真实信息源接入
 - pgvector + pg_trgm Hybrid Retrieval
 - 结构化模型判定、可反查证据与历史 Novelty
 - 同日幂等、来源可追溯的 Daily Intelligence Brief
+- 无 UI 的 Agent Hook 反馈事件、可审计信号与有界排序调整
 
 后端代码和启动说明位于 [`pil/`](./pil/)。
 
@@ -37,4 +38,6 @@ RSS / Atom Source Connection
 → 结构化 Judge 与证据校验
 → 版本化 Relevance Evaluation
 → Daily Brief 选材、生成与持久化
+→ Agent Hook 观察与显式/高置信反馈
+→ Context + Source 范围内的可逆排序调整
 ```

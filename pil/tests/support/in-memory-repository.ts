@@ -6,6 +6,8 @@ import {
 } from "../../src/domain/errors.js";
 import type {
   Actor,
+  AgentEvent,
+  AgentHookEventInput,
   ApprovalStatus,
   AuditEvent,
   BeginBriefGenerationInput,
@@ -19,8 +21,11 @@ import type {
   CreateContextItemInput,
   CreateSourceConnectionInput,
   CreateUserInput,
+  DerivedFeedbackSignalInput,
   EmbeddingState,
+  FeedbackSignal,
   HybridContextCandidate,
+  HookTraceContext,
   NearestSourceItem,
   RelevanceEvaluation,
   RelevanceEvaluationFilters,
@@ -32,6 +37,8 @@ import type {
   UpsertSourceItemInput,
   UpdateContextItemInput,
   User,
+  RankingAdjustment,
+  RecordAgentEventResult,
 } from "../../src/domain/types.js";
 import type { PilRepository } from "../../src/repositories/pil-repository.js";
 
@@ -83,6 +90,9 @@ export class InMemoryPilRepository implements PilRepository {
     { embedding: number[]; model: string; contentHash: string }
   >();
   private readonly briefs = new Map<string, Brief>();
+  private readonly agentEvents = new Map<string, AgentEvent>();
+  private readonly feedbackSignals = new Map<string, FeedbackSignal>();
+  private readonly rankingAdjustments = new Map<string, RankingAdjustment>();
   private readonly relevanceEvaluations = new Map<
     string,
     RelevanceEvaluation
@@ -633,7 +643,7 @@ export class InMemoryPilRepository implements PilRepository {
         (evaluation) =>
           evaluation.userId === userId &&
           evaluation.scoringVersion === scoringVersion &&
-          evaluation.score >= minimumScore &&
+          evaluation.score >= Math.max(0, minimumScore - 0.25) &&
           evaluation.userRelevanceScore >= 0.45 &&
           evaluation.relatedContextIds.length > 0 &&
           evaluation.judgement.keep === true,
@@ -643,13 +653,43 @@ export class InMemoryPilRepository implements PilRepository {
         if (!sourceItem) return [];
         const timestamp =
           sourceItem.publishedAt?.getTime() ?? sourceItem.fetchedAt.getTime();
-        return timestamp >= start && timestamp < end
-          ? [{ evaluation, sourceItem }]
+        if (timestamp < start || timestamp >= end) return [];
+        const rawAdjustment = [...this.rankingAdjustments.values()]
+          .filter(
+            (adjustment) =>
+              adjustment.userId === userId &&
+              adjustment.expiresAt.getTime() > Date.now() &&
+              (!adjustment.contextItemId ||
+                evaluation.relatedContextIds.includes(
+                  adjustment.contextItemId,
+                )) &&
+              (!adjustment.sourceConnectionId ||
+                adjustment.sourceConnectionId === sourceItem.connectionId),
+          )
+          .reduce((sum, adjustment) => sum + adjustment.delta, 0);
+        const rankingAdjustment = Math.max(
+          -0.25,
+          Math.min(0.25, rawAdjustment),
+        );
+        const effectiveScore = Math.max(
+          0,
+          Math.min(1, evaluation.score + rankingAdjustment),
+        );
+        return effectiveScore >= minimumScore
+          ? [
+              {
+                evaluation,
+                sourceItem,
+                baseScore: evaluation.score,
+                effectiveScore,
+                rankingAdjustment,
+              },
+            ]
           : [];
       })
       .sort(
         (left, right) =>
-          right.evaluation.score - left.evaluation.score ||
+          right.effectiveScore - left.effectiveScore ||
           (right.sourceItem.publishedAt?.getTime() ??
             right.sourceItem.fetchedAt.getTime()) -
             (left.sourceItem.publishedAt?.getTime() ??
@@ -734,6 +774,7 @@ export class InMemoryPilRepository implements PilRepository {
     brief.updatedAt = now;
     brief.items = input.items.map((item) => ({
       id: randomUUID(),
+      traceId: item.traceId,
       userId,
       briefId,
       sourceItemId: item.sourceItemId,
@@ -766,6 +807,109 @@ export class InMemoryPilRepository implements PilRepository {
       brief.failureMessage = message.slice(0, 2_000);
       brief.updatedAt = new Date();
     }
+  }
+
+  async getHookTraceContexts(
+    userId: string,
+    traceIds: string[],
+  ): Promise<HookTraceContext[]> {
+    const traceIdSet = new Set(traceIds);
+    return [...this.briefs.values()]
+      .filter((brief) => brief.userId === userId)
+      .flatMap((brief) => brief.items)
+      .filter((item) => traceIdSet.has(item.traceId))
+      .flatMap((briefItem) => {
+        const sourceItem = this.sourceItems.get(briefItem.sourceItemId);
+        return sourceItem
+          ? [{ briefItem: clone(briefItem), sourceItem: clone(sourceItem) }]
+          : [];
+      });
+  }
+
+  async recordAgentEvent(
+    userId: string,
+    input: AgentHookEventInput,
+    derivedSignals: DerivedFeedbackSignalInput[],
+    actor: Actor,
+  ): Promise<RecordAgentEventResult> {
+    const existing = [...this.agentEvents.values()].find(
+      (event) =>
+        event.userId === userId &&
+        event.idempotencyKey === input.idempotencyKey,
+    );
+    if (existing) {
+      const signals = [...this.feedbackSignals.values()].filter(
+        (signal) => signal.agentEventId === existing.id,
+      );
+      const signalIds = new Set(signals.map((signal) => signal.id));
+      return {
+        event: clone(existing),
+        created: false,
+        signals: signals.map(clone),
+        adjustments: [...this.rankingAdjustments.values()]
+          .filter((adjustment) =>
+            signalIds.has(adjustment.feedbackSignalId),
+          )
+          .map(clone),
+      };
+    }
+
+    const now = new Date();
+    const event: AgentEvent = {
+      id: randomUUID(),
+      userId,
+      ...clone(input),
+      createdAt: now,
+    };
+    this.agentEvents.set(event.id, event);
+    const signals: FeedbackSignal[] = [];
+    const adjustments: RankingAdjustment[] = [];
+    for (const derived of derivedSignals) {
+      const signal: FeedbackSignal = {
+        id: randomUUID(),
+        userId,
+        agentEventId: event.id,
+        briefItemId: derived.briefItemId,
+        signalType: derived.signalType,
+        dimension: derived.dimension,
+        explicitness: derived.explicitness,
+        confidence: derived.confidence,
+        applicationStatus: derived.applicationStatus,
+        evidence: clone(derived.evidence),
+        derivationVersion: derived.derivationVersion,
+        createdAt: now,
+      };
+      this.feedbackSignals.set(signal.id, signal);
+      signals.push(signal);
+      for (const inputAdjustment of derived.adjustments) {
+        const adjustment: RankingAdjustment = {
+          id: randomUUID(),
+          userId,
+          feedbackSignalId: signal.id,
+          briefItemId: derived.briefItemId,
+          contextItemId: inputAdjustment.contextItemId,
+          sourceConnectionId: inputAdjustment.sourceConnectionId,
+          dimension: inputAdjustment.dimension,
+          delta: inputAdjustment.delta,
+          adjustmentVersion: inputAdjustment.adjustmentVersion,
+          expiresAt: inputAdjustment.expiresAt,
+          createdAt: now,
+        };
+        this.rankingAdjustments.set(adjustment.id, adjustment);
+        adjustments.push(adjustment);
+      }
+    }
+    this.addAudit(userId, actor, "create", "agent_event", event.id, {
+      hookType: event.hookType,
+      signalCount: signals.length,
+      adjustmentCount: adjustments.length,
+    });
+    return {
+      event: clone(event),
+      created: true,
+      signals: signals.map(clone),
+      adjustments: adjustments.map(clone),
+    };
   }
 
   async upsertRelevanceEvaluation(

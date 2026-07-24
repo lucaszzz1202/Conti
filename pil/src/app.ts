@@ -12,14 +12,19 @@ import {
 } from "./domain/errors.js";
 import {
   approvalStatuses,
+  agentEventOutcomes,
+  agentEventRelations,
+  agentHookTypes,
   contextStatuses,
   contextTypes,
+  explicitFeedbackSignals,
   sourceTypes,
   type Actor,
 } from "./domain/types.js";
 import type { PilRepository } from "./repositories/pil-repository.js";
 import type { FeedSource } from "./services/feed-source.js";
 import type { BriefService } from "./services/brief-service.js";
+import type { AgentHookService } from "./services/agent-hook-service.js";
 import {
   type RelevanceService,
 } from "./services/relevance-engine.js";
@@ -101,6 +106,66 @@ const createSourceConnectionSchema = z.object({
     }),
 });
 
+const agentHookEventSchema = z
+  .object({
+    hookType: z.enum(agentHookTypes),
+    traceIds: z.array(uuidSchema).max(20).default([]),
+    sessionId: z.string().min(1).max(200),
+    taskId: z.string().min(1).max(200),
+    idempotencyKey: z.string().min(1).max(200),
+    observedAt: dateSchema,
+    relation: z.enum(agentEventRelations).nullable().default(null),
+    outcome: z.enum(agentEventOutcomes).nullable().default(null),
+    explicitSignal: z
+      .enum(explicitFeedbackSignals)
+      .nullable()
+      .default(null),
+    evidenceQuote: z.string().min(1).max(1_000).nullable().default(null),
+    confidence: z.number().min(0).max(1).default(0.8),
+    metadata: z.record(z.string(), z.unknown()).default({}),
+    hookVersion: z.string().min(1).max(64).default("unknown"),
+  })
+  .superRefine((value, context) => {
+    if (value.hookType === "after_tool_call" && value.outcome === null) {
+      context.addIssue({
+        code: "custom",
+        path: ["outcome"],
+        message: "after_tool_call requires outcome",
+      });
+    }
+    if (
+      value.explicitSignal !== null &&
+      (value.hookType !== "after_turn" ||
+        value.relation !== "explicit_feedback" ||
+        value.evidenceQuote === null ||
+        value.traceIds.length === 0)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["explicitSignal"],
+        message:
+          "explicit feedback requires after_turn, explicit_feedback relation, evidenceQuote, and traceIds",
+      });
+    }
+    if (
+      value.relation === "suggested_action" &&
+      value.traceIds.length === 0
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["traceIds"],
+        message: "suggested_action requires traceIds",
+      });
+    }
+    if (JSON.stringify(value.metadata).length > 8_000) {
+      context.addIssue({
+        code: "custom",
+        path: ["metadata"],
+        message: "metadata must be at most 8000 serialized characters",
+      });
+    }
+  });
+
 function getActor(request: FastifyRequest): Actor {
   const actorId = request.headers["x-actor-id"];
   const rawActorType = request.headers["x-actor-type"];
@@ -129,6 +194,7 @@ export interface BuildAppOptions {
   feedSource?: FeedSource;
   relevanceService?: RelevanceService;
   briefService?: BriefService;
+  agentHookService?: AgentHookService;
   logger?: boolean;
 }
 
@@ -150,6 +216,15 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       throw new ServiceUnavailableError("Brief service is not configured");
     }
     return options.briefService;
+  };
+
+  const requireAgentHookService = (): AgentHookService => {
+    if (!options.agentHookService) {
+      throw new ServiceUnavailableError(
+        "Agent hook service is not configured",
+      );
+    }
+    return options.agentHookService;
   };
 
   app.setErrorHandler((error, _request, reply) => {
@@ -641,6 +716,32 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     return {
       data: await requireBriefService().getByDate(userId, briefDate),
     };
+  });
+
+  app.post("/v1/users/:userId/agent-events", async (request, reply) => {
+    const { userId } = userParamsSchema.parse(request.params);
+    await assertUserExists(repository, userId);
+    const input = z
+      .object({
+        events: z.array(agentHookEventSchema).min(1).max(100),
+      })
+      .parse(request.body);
+    const results = await requireAgentHookService().recordBatch(
+      userId,
+      input.events.map((event) => ({
+        ...event,
+        observedAt: new Date(event.observedAt),
+      })),
+      getActor(request),
+    );
+    return reply.code(202).send({
+      data: {
+        accepted: results.length,
+        created: results.filter((result) => result.created).length,
+        duplicate: results.filter((result) => !result.created).length,
+        results,
+      },
+    });
   });
 
   app.get("/v1/users/:userId/audit-events", async (request) => {

@@ -288,6 +288,7 @@ export interface BriefItemCitation {
 
 export interface BriefItem {
   id: string;
+  traceId: string;
   userId: string;
   briefId: string;
   sourceItemId: string;
@@ -324,6 +325,9 @@ export interface Brief {
 export interface BriefCandidate {
   evaluation: RelevanceEvaluation;
   sourceItem: SourceItem;
+  baseScore: number;
+  effectiveScore: number;
+  rankingAdjustment: number;
 }
 
 export interface BeginBriefGenerationInput {
@@ -334,6 +338,7 @@ export interface BeginBriefGenerationInput {
 }
 
 export interface GeneratedBriefItemInput {
+  traceId: string;
   sourceItemId: string;
   relevanceEvaluationId: string;
   rank: number;
@@ -351,4 +356,139 @@ export interface CompleteBriefInput {
   inputEvaluationIds: string[];
   generation: Record<string, unknown>;
   items: GeneratedBriefItemInput[];
+}
+
+export const agentHookTypes = [
+  "on_context_injected",
+  "after_turn",
+  "after_tool_call",
+  "on_task_completed",
+] as const;
+export type AgentHookType = (typeof agentHookTypes)[number];
+
+export const agentEventOutcomes = [
+  "success",
+  "failed",
+  "cancelled",
+  "unknown",
+] as const;
+export type AgentEventOutcome = (typeof agentEventOutcomes)[number];
+
+export const agentEventRelations = [
+  "context_available",
+  "context_used",
+  "suggested_action",
+  "explicit_feedback",
+] as const;
+export type AgentEventRelation = (typeof agentEventRelations)[number];
+
+export const explicitFeedbackSignals = [
+  "useful",
+  "irrelevant",
+  "already_known",
+  "duplicate",
+  "correction",
+  "mute_requested",
+] as const;
+export type ExplicitFeedbackSignal =
+  (typeof explicitFeedbackSignals)[number];
+
+export interface AgentHookEventInput {
+  hookType: AgentHookType;
+  traceIds: string[];
+  sessionId: string;
+  taskId: string;
+  idempotencyKey: string;
+  observedAt: Date;
+  relation: AgentEventRelation | null;
+  outcome: AgentEventOutcome | null;
+  explicitSignal: ExplicitFeedbackSignal | null;
+  evidenceQuote: string | null;
+  confidence: number;
+  metadata: Record<string, unknown>;
+  hookVersion: string;
+}
+
+export interface AgentEvent extends AgentHookEventInput {
+  id: string;
+  userId: string;
+  createdAt: Date;
+}
+
+export type FeedbackSignalType =
+  | ExplicitFeedbackSignal
+  | "action_completed"
+  | "action_failed";
+
+export type FeedbackDimension =
+  | "relevance"
+  | "novelty"
+  | "deduplication"
+  | "action_value"
+  | "context"
+  | "filter";
+
+export type FeedbackApplicationStatus =
+  | "recorded"
+  | "applied"
+  | "candidate";
+
+export interface FeedbackSignal {
+  id: string;
+  userId: string;
+  agentEventId: string;
+  briefItemId: string;
+  signalType: FeedbackSignalType;
+  dimension: FeedbackDimension;
+  explicitness: "explicit" | "observed";
+  confidence: number;
+  applicationStatus: FeedbackApplicationStatus;
+  evidence: Record<string, unknown>;
+  derivationVersion: string;
+  createdAt: Date;
+}
+
+export interface RankingAdjustment {
+  id: string;
+  userId: string;
+  feedbackSignalId: string;
+  briefItemId: string;
+  contextItemId: string | null;
+  sourceConnectionId: string | null;
+  dimension: FeedbackDimension;
+  delta: number;
+  adjustmentVersion: string;
+  expiresAt: Date;
+  createdAt: Date;
+}
+
+export interface HookTraceContext {
+  briefItem: BriefItem;
+  sourceItem: SourceItem;
+}
+
+export interface DerivedFeedbackSignalInput {
+  briefItemId: string;
+  signalType: FeedbackSignalType;
+  dimension: FeedbackDimension;
+  explicitness: "explicit" | "observed";
+  confidence: number;
+  applicationStatus: FeedbackApplicationStatus;
+  evidence: Record<string, unknown>;
+  derivationVersion: string;
+  adjustments: Array<{
+    contextItemId: string | null;
+    sourceConnectionId: string | null;
+    dimension: FeedbackDimension;
+    delta: number;
+    adjustmentVersion: string;
+    expiresAt: Date;
+  }>;
+}
+
+export interface RecordAgentEventResult {
+  event: AgentEvent;
+  created: boolean;
+  signals: FeedbackSignal[];
+  adjustments: RankingAdjustment[];
 }

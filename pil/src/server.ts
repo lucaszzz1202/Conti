@@ -3,6 +3,7 @@ import { loadConfig } from "./config.js";
 import { createPool } from "./db/pool.js";
 import { PostgresPilRepository } from "./repositories/postgres-pil-repository.js";
 import { OpenAiCompatibleGateway } from "./services/ai-gateway.js";
+import { AgentHookService } from "./services/agent-hook-service.js";
 import { DailyBriefService } from "./services/brief-service.js";
 import { HttpFeedSource } from "./services/feed-source.js";
 import { HybridRelevanceService } from "./services/relevance-engine.js";
@@ -42,11 +43,13 @@ const briefService = gateway
       lookbackHours: config.BRIEF_LOOKBACK_HOURS,
     })
   : undefined;
+const agentHookService = new AgentHookService(repository);
 const app = buildApp({
   repository,
   feedSource,
   ...(relevanceService ? { relevanceService } : {}),
   ...(briefService ? { briefService } : {}),
+  agentHookService,
   logger: true,
 });
 

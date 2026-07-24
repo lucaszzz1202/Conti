@@ -43,10 +43,13 @@ describe("PostgreSQL migration", () => {
       ORDER BY table_name
     `);
     expect(tables.rows.map((row) => row.table_name)).toEqual([
+      "agent_events",
       "audit_events",
       "brief_items",
       "briefs",
       "context_items",
+      "feedback_signals",
+      "ranking_adjustments",
       "relevance_evaluations",
       "source_connections",
       "source_items",
@@ -248,12 +251,13 @@ describe("PostgreSQL migration", () => {
     await database.query(
       `
         INSERT INTO brief_items (
-          id, user_id, brief_id, source_item_id,
+          id, trace_id, user_id, brief_id, source_item_id,
           relevance_evaluation_id, rank, what_happened,
           why_it_matters, impact_type, suggested_action,
           related_context_ids, citations_json, uncertainty
         )
         VALUES (
+          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
           'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
           $1,
           '99999999-9999-4999-8999-999999999999',
@@ -275,11 +279,12 @@ describe("PostgreSQL migration", () => {
       database.query(
         `
           INSERT INTO brief_items (
-            id, user_id, brief_id, source_item_id,
+            id, trace_id, user_id, brief_id, source_item_id,
             relevance_evaluation_id, rank, what_happened,
             why_it_matters, impact_type, suggested_action, uncertainty
           )
           VALUES (
+            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
             'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
             $1,
             '99999999-9999-4999-8999-999999999999',
@@ -291,6 +296,99 @@ describe("PostgreSQL migration", () => {
             'watch',
             'No action',
             0.2
+          )
+        `,
+        [userId],
+      ),
+    ).rejects.toThrow();
+
+    await database.query(
+      `
+        INSERT INTO agent_events (
+          id, user_id, hook_type, trace_ids, session_id, task_id,
+          idempotency_key, observed_at, relation, explicit_signal,
+          evidence_quote, confidence, hook_version
+        )
+        VALUES (
+          'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+          $1,
+          'after_turn',
+          ARRAY['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa']::UUID[],
+          'session-1',
+          'task-1',
+          'feedback-1',
+          '2026-07-24T02:00:00Z',
+          'explicit_feedback',
+          'irrelevant',
+          'Not relevant to my current goal',
+          1,
+          'test-hook-v1'
+        )
+      `,
+      [userId],
+    );
+    await database.query(
+      `
+        INSERT INTO feedback_signals (
+          id, user_id, agent_event_id, brief_item_id, signal_type,
+          dimension, explicitness, confidence, application_status,
+          evidence_json, derivation_version
+        )
+        VALUES (
+          'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+          $1,
+          'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          'irrelevant',
+          'relevance',
+          'explicit',
+          1,
+          'applied',
+          '{"traceId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}'::JSONB,
+          'agent-hook-rules-v1'
+        )
+      `,
+      [userId],
+    );
+    await database.query(
+      `
+        INSERT INTO ranking_adjustments (
+          id, user_id, feedback_signal_id, brief_item_id,
+          context_item_id, source_connection_id, dimension,
+          delta, adjustment_version, expires_at
+        )
+        VALUES (
+          'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+          $1,
+          'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+          'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          '22222222-2222-4222-8222-222222222222',
+          '44444444-4444-4444-8444-444444444444',
+          'relevance',
+          -0.12,
+          'bounded-context-source-v1',
+          '2026-08-23T02:00:00Z'
+        )
+      `,
+      [userId],
+    );
+    await expect(
+      database.query(
+        `
+          INSERT INTO agent_events (
+            id, user_id, hook_type, session_id, task_id,
+            idempotency_key, observed_at, confidence, hook_version
+          )
+          VALUES (
+            'ffffffff-ffff-4fff-8fff-ffffffffffff',
+            $1,
+            'on_context_injected',
+            'session-1',
+            'task-1',
+            'feedback-1',
+            '2026-07-24T02:01:00Z',
+            0.8,
+            'test-hook-v1'
           )
         `,
         [userId],

@@ -1,5 +1,6 @@
 import type {
   Actor,
+  AgentHookEventInput,
   AuditEvent,
   BeginBriefGenerationInput,
   Brief,
@@ -12,10 +13,13 @@ import type {
   CreateSourceConnectionInput,
   CreateUserInput,
   EmbeddingState,
+  DerivedFeedbackSignalInput,
   HybridContextCandidate,
+  HookTraceContext,
   NearestSourceItem,
   RelevanceEvaluation,
   RelevanceEvaluationFilters,
+  RecordAgentEventResult,
   SourceConnection,
   SourceItem,
   SourceItemFilters,
@@ -163,6 +167,18 @@ export interface PilRepository {
     briefId: string,
     message: string,
   ): Promise<void>;
+
+  getHookTraceContexts(
+    userId: string,
+    traceIds: string[],
+  ): Promise<HookTraceContext[]>;
+
+  recordAgentEvent(
+    userId: string,
+    input: AgentHookEventInput,
+    derivedSignals: DerivedFeedbackSignalInput[],
+    actor: Actor,
+  ): Promise<RecordAgentEventResult>;
 
   upsertRelevanceEvaluation(
     userId: string,

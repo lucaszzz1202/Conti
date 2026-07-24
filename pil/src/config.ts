@@ -35,6 +35,18 @@ const envSchema = z.object({
     .min(1)
     .max(50)
     .default(12),
+  ACTIVITY_MAX_EMBEDDINGS_PER_RUN: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(100)
+    .default(20),
+  ACTIVITY_MAX_OBSERVATIONS_CONSIDERED: z.coerce
+    .number()
+    .int()
+    .min(20)
+    .max(2_000)
+    .default(200),
   BRIEF_LOOKBACK_HOURS: z.coerce
     .number()
     .int()

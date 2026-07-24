@@ -1,4 +1,5 @@
 import type {
+  ActivityObservationInput,
   AgentHookEventInput,
   ExplicitFeedbackSignal,
   ResolvedAgentContextItem,
@@ -11,6 +12,7 @@ export interface AdapterConfig {
   userId: string;
   token: string | null;
   autoInject: boolean;
+  observeActivity: boolean;
   stateDirectory: string;
   resolveTimeoutMs: number;
   eventTimeoutMs: number;
@@ -40,11 +42,19 @@ export interface SessionState {
   activeTaskId: string | null;
   activeTraceIds: string[];
   seenTraceIds: string[];
+  activeTaskSummary: string | null;
+  activeTaskFingerprint: string | null;
+  activeProjectRef: string | null;
   updatedAt: string;
 }
 
 export interface QueuedAgentEvent
   extends Omit<AgentHookEventInput, "observedAt"> {
+  observedAt: string;
+}
+
+export interface QueuedActivityObservation
+  extends Omit<ActivityObservationInput, "observedAt"> {
   observedAt: string;
 }
 

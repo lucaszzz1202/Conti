@@ -23,6 +23,7 @@ Sprint 1 已完成 User Context 核心，Sprint 2 已开始真实信息源接入
 - dev-server 用户级常驻服务、本机自动 SSH Tunnel 与 Adapter Bearer 鉴权
 - 用户配置的 Email Brief 渠道、两小时增量 Pipeline 与 Token 预算熔断
 - AgentMail 邮件自然回复反馈、精确 Brief 关联与无模型规则解析
+- Claude Code / Codex 最小化任务观察、每日聚合与 14 天短期 Context Candidate
 
 后端代码和启动说明位于 [`pil/`](./pil/)。
 
@@ -47,4 +48,7 @@ RSS / Atom Source Connection
 → 可选 Agent Hook 观察与显式/高置信反馈
 → Context + Source 范围内的可逆排序调整
 → Claude Code / Codex Runtime Adapter
+→ 脱敏 Activity Observation（不保存完整对话、代码或工具参数）
+→ 每日批量 Embedding + 重复证据聚合
+→ 低置信、14 天过期的 Provisional Context
 ```

@@ -70,6 +70,7 @@ class StubRelevanceService implements RelevanceService {
     return contexts.slice(0, limit).map((context) => ({
       contextItemId: context.id,
       contextType: context.contextType,
+      approvalStatus: context.approvalStatus,
       summary: context.summary,
       score: 0.03,
       vectorSimilarity: 0.9,

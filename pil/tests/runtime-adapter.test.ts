@@ -17,6 +17,7 @@ async function config(): Promise<AdapterConfig> {
     userId: "11111111-1111-4111-8111-111111111111",
     token: null,
     autoInject: true,
+    observeActivity: false,
     stateDirectory,
     resolveTimeoutMs: 500,
     eventTimeoutMs: 500,
@@ -174,6 +175,77 @@ it("does not resolve or inject context when automatic injection is disabled", as
 
   expect(output).toEqual({});
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it("observes a minimized task without enabling context injection", async () => {
+  const requests: Array<{
+    url: string;
+    body: Record<string, unknown>;
+  }> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      requests.push({
+        url: String(input),
+        body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+      });
+      return new Response(
+        JSON.stringify({ data: { accepted: 1, created: 1, duplicate: 0 } }),
+        { status: 202 },
+      );
+    }),
+  );
+  const adapterConfig = {
+    ...(await config()),
+    autoInject: false,
+    observeActivity: true,
+  };
+
+  await handleRuntimeHook(
+    "codex",
+    {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "session-observe",
+      turn_id: "turn-observe",
+      cwd: "/workspace/Conti",
+      prompt:
+        "实现任务观察 password: top-secret lucas@example.com\n```ts\nconst hidden = true;\n```",
+    },
+    adapterConfig,
+  );
+  const output = await handleRuntimeHook(
+    "codex",
+    {
+      hook_event_name: "Stop",
+      session_id: "session-observe",
+      turn_id: "turn-observe",
+      cwd: "/workspace/Conti",
+    },
+    adapterConfig,
+  );
+
+  expect(output).toEqual({});
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.url).toContain("/activity-observations");
+  expect(requests[0]?.body).toMatchObject({
+    observations: [
+      expect.objectContaining({
+        runtime: "codex",
+        taskId: "turn-observe",
+        projectRef: "Conti",
+        outcome: "unknown",
+      }),
+    ],
+  });
+  const taskSummary = (
+    requests[0]?.body.observations as Array<{ taskSummary: string }>
+  )[0]!.taskSummary;
+  expect(taskSummary).toContain("[secret]");
+  expect(taskSummary).toContain("[email]");
+  expect(taskSummary).toContain("[code]");
+  expect(taskSummary).not.toContain("top-secret");
+  expect(taskSummary).not.toContain("const hidden");
+  expect(requests[0]?.url).not.toContain("/agent-context/resolve");
 });
 
 describe("runtime event mapping", () => {

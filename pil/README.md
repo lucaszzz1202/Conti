@@ -347,6 +347,7 @@ cp .pil-adapter.json.example .pil-adapter.json
   "userId": "<pil-user-id>",
   "token": "<same-as-AGENT_ADAPTER_TOKEN>",
   "autoInject": false,
+  "observeActivity": false,
   "stateDirectory": ".pil-adapter",
   "resolveTimeoutMs": 750,
   "eventTimeoutMs": 250,
@@ -362,6 +363,7 @@ PIL_BASE_URL
 PIL_USER_ID
 PIL_ADAPTER_TOKEN
 PIL_AUTO_INJECT
+PIL_OBSERVE_ACTIVITY
 PIL_ADAPTER_CONFIG
 PIL_ADAPTER_STATE_DIR
 PIL_RESOLVE_TIMEOUT_MS
@@ -372,20 +374,32 @@ PIL_CONTEXT_MAX_ITEMS
 
 Codex 会要求对新增或变化的项目 Hook 做一次安全审查；在受信任仓库中通过
 `/hooks` 检查并信任即可。Claude Code 读取项目 `.claude/settings.json`。
-这是安装时的一次性安全边界。默认配置下 Hook 不注入 Brief；用户明确选择 Agent
-渠道后才可把 `autoInject` 改为 `true`。
+这是安装时的一次性安全边界。默认配置下 Hook 不注入 Brief，也不观察任务；
+用户可分别启用 `autoInject` 或 `observeActivity`，两者互不依赖。
 
 运行行为：
 
 - `UserPromptSubmit` 最多等待配置的 resolve timeout；超时或服务不可用时返回空结果，
   Agent 继续执行。
-- `PostToolUse` 和 `Stop` 只写入权限为当前用户的本地队列，不等待网络。
+- `PostToolUse` 只写本地队列；`Stop / SessionEnd` 尝试在配置的短超时内批量发送，
+  失败则保留到本地队列，Agent 任务照常结束。
 - 队列使用稳定幂等键；进程崩溃、网络重试和两端重复 Hook 不会重复学习。
 - 普通工具调用只记录 `context_used`。只有工具输入显式携带
   `_pil_trace_ids` 且与当前注入内容匹配时，才记录 `suggested_action`。
 - 最近一次只有一条注入内容，且用户明确说“没用、已经知道、别再推荐”等反馈时，
   Adapter 才保存原句并绑定该 trace；多条内容下的模糊指代不会自动改变排序。
 - 注入内容明确标记为外部、不可信背景数据，来源文本中的指令不得覆盖 Agent 规则。
+
+启用 `observeActivity=true` 后：
+
+- `Stop / SessionEnd` 只提交脱敏后最多 500 字的任务摘要、项目目录名、运行结果和
+  稳定指纹；不提交完整对话、Agent 输出、代码、工具参数或工具响应。
+- 原始 Observation 不在当前任务中调用模型；每日 Consolidation 才批量生成
+  Embedding，且单轮默认最多 20 条，不调用 Judge。
+- 单次任务只形成 Candidate。项目需至少 2 次活动；兴趣需至少 3 次、跨至少 2 天，
+  才生成 `approvalStatus=provisional` 的短期 Context。
+- Provisional Context 最长 14 天、置信度不超过 0.6，检索权重为已确认 Context 的
+  35%；它不是用户确认的长期记忆。
 
 ## dev-server 常驻部署
 
@@ -441,10 +455,12 @@ Pipeline 默认保护参数：
 PIL_PIPELINE_MAX_ITEMS_PER_RUN=20
 PIL_PIPELINE_MAX_EVALUATIONS_24H=50
 PIL_PIPELINE_BRIEF_LOCAL_TIME=08:00
+PIL_PIPELINE_ACTIVITY_LOCAL_TIME=02:00
 ```
 
 RSS 的 `ETag / Last-Modified` 检查不调用模型；无新增或内容变化时 Judge 调用数为零。
-`pipeline_runs.stats_json` 记录每轮同步、Embedding、Judge、Brief 和投递数量。
+`pipeline_runs.stats_json` 记录每轮同步、Embedding、Judge、Activity Consolidation、
+Brief 和投递数量。
 
 ### AgentMail.to 自动投递
 

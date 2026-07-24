@@ -14,7 +14,12 @@ export type ContextType = (typeof contextTypes)[number];
 export const sourceTypes = ["user", "connector", "agent", "system"] as const;
 export type SourceType = (typeof sourceTypes)[number];
 
-export const approvalStatuses = ["pending", "approved", "rejected"] as const;
+export const approvalStatuses = [
+  "pending",
+  "provisional",
+  "approved",
+  "rejected",
+] as const;
 export type ApprovalStatus = (typeof approvalStatuses)[number];
 
 export const contextStatuses = [
@@ -108,6 +113,71 @@ export interface Actor {
   id: string;
 }
 
+export const activityRuntimes = ["claude-code", "codex"] as const;
+export type ActivityRuntime = (typeof activityRuntimes)[number];
+
+export interface ActivityObservationInput {
+  runtime: ActivityRuntime;
+  sessionId: string;
+  taskId: string;
+  idempotencyKey: string;
+  observedAt: Date;
+  outcome: AgentEventOutcome;
+  taskSummary: string;
+  taskFingerprint: string;
+  projectRef: string | null;
+  metadata: Record<string, unknown>;
+  observationVersion: string;
+}
+
+export interface ActivityObservation extends ActivityObservationInput {
+  id: string;
+  userId: string;
+  embedding: number[] | null;
+  embeddingModel: string | null;
+  embeddedAt: Date | null;
+  createdAt: Date;
+}
+
+export type ContextCandidateType = "interest" | "project";
+export type ContextCandidateStatus =
+  | "observed"
+  | "active"
+  | "expired"
+  | "rejected";
+
+export interface ContextCandidate {
+  id: string;
+  userId: string;
+  contextItemId: string | null;
+  candidateType: ContextCandidateType;
+  candidateKey: string;
+  summary: string;
+  evidenceObservationIds: string[];
+  occurrenceCount: number;
+  distinctDayCount: number;
+  confidence: number;
+  status: ContextCandidateStatus;
+  centroidEmbedding: number[];
+  embeddingModel: string;
+  firstObservedAt: Date;
+  lastObservedAt: Date;
+  expiresAt: Date;
+  candidateVersion: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ActivityConsolidationResult {
+  localDate: string;
+  created: boolean;
+  embedded: number;
+  observationsConsidered: number;
+  candidatesObserved: number;
+  candidatesActivated: number;
+  provisionalContextsCreated: number;
+}
+
 export type SourceConnectionStatus = "active" | "error" | "revoked";
 
 export interface SourceConnection {
@@ -187,6 +257,7 @@ export interface CompleteSourceSyncInput {
 export interface ContextMatch {
   contextItemId: string;
   contextType: ContextType;
+  approvalStatus: ApprovalStatus;
   summary: string;
   score: number;
   vectorSimilarity: number | null;

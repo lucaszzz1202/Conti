@@ -38,6 +38,10 @@ const envSchema = z
       .string()
       .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
       .default("08:00"),
+    PIL_PIPELINE_ACTIVITY_LOCAL_TIME: z
+      .string()
+      .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+      .default("02:00"),
     PIL_PIPELINE_HTTP_TIMEOUT_MS: z.coerce
       .number()
       .int()
@@ -103,6 +107,8 @@ const runner = new PipelineRunner({
   maxEvaluationsPer24Hours:
     config.PIL_PIPELINE_MAX_EVALUATIONS_24H,
   briefLocalTime: config.PIL_PIPELINE_BRIEF_LOCAL_TIME,
+  activityConsolidationLocalTime:
+    config.PIL_PIPELINE_ACTIVITY_LOCAL_TIME,
   ...(feedbackPoller ? { feedbackPoller } : {}),
 });
 

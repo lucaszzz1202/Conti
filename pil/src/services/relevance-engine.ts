@@ -46,7 +46,7 @@ function sourceText(item: SourceItem): string {
 function isEffectiveContext(context: ContextItem, now: Date): boolean {
   return (
     context.status === "active" &&
-    context.approvalStatus === "approved" &&
+    ["approved", "provisional"].includes(context.approvalStatus) &&
     context.effectiveFrom <= now &&
     (!context.effectiveTo || context.effectiveTo > now)
   );
@@ -210,9 +210,11 @@ export class HybridRelevanceService implements RelevanceService {
     );
     const shouldJudge = result.candidates.some(
       (candidate) =>
-        (candidate.vectorSimilarity ?? 0) >=
+        (candidate.vectorSimilarity ?? 0) *
+          (candidate.approvalStatus === "provisional" ? 0.35 : 1) >=
           MINIMUM_JUDGE_VECTOR_SIMILARITY ||
-        (candidate.lexicalSimilarity ?? 0) >=
+        (candidate.lexicalSimilarity ?? 0) *
+          (candidate.approvalStatus === "provisional" ? 0.35 : 1) >=
           MINIMUM_JUDGE_LEXICAL_SIMILARITY,
     );
     if (!shouldJudge) {

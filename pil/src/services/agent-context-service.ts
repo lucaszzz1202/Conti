@@ -27,11 +27,12 @@ function round(value: number): number {
 }
 
 function matchConfidence(match: ContextMatch): number {
+  const confidence = Math.max(
+    match.vectorSimilarity ?? 0,
+    match.lexicalSimilarity ?? 0,
+  );
   return round(
-    Math.max(
-      match.vectorSimilarity ?? 0,
-      match.lexicalSimilarity ?? 0,
-    ),
+    confidence * (match.approvalStatus === "provisional" ? 0.35 : 1),
   );
 }
 
@@ -87,7 +88,6 @@ export class AgentContextService {
       user.id,
       {
         status: "active",
-        approvalStatus: "approved",
       },
     );
     const matches = await this.options.relevanceService.retrieveContexts(

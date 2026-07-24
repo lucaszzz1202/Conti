@@ -2,12 +2,14 @@ import { buildApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createPool } from "./db/pool.js";
 import { PostgresPilRepository } from "./repositories/postgres-pil-repository.js";
+import { PostgresActivityContextStore } from "./repositories/activity-context-store.js";
 import { OpenAiCompatibleGateway } from "./services/ai-gateway.js";
 import { AgentHookService } from "./services/agent-hook-service.js";
 import { AgentContextService } from "./services/agent-context-service.js";
 import { DailyBriefService } from "./services/brief-service.js";
 import { HttpFeedSource } from "./services/feed-source.js";
 import { HybridRelevanceService } from "./services/relevance-engine.js";
+import { ActivityContextService } from "./services/activity-context-service.js";
 import { PostgresDeliveryStore } from "./delivery/delivery-store.js";
 import {
   BriefDeliveryService,
@@ -40,6 +42,16 @@ const relevanceService = gateway
       judge: gateway,
       judgeModel: gateway.judgementModel,
       candidateLimit: config.RETRIEVAL_CANDIDATE_LIMIT,
+    })
+  : undefined;
+const activityContextService = gateway
+  ? new ActivityContextService({
+      store: new PostgresActivityContextStore(pool),
+      repository,
+      embeddingProvider: gateway,
+      maxEmbeddingsPerRun: config.ACTIVITY_MAX_EMBEDDINGS_PER_RUN,
+      maxObservationsConsidered:
+        config.ACTIVITY_MAX_OBSERVATIONS_CONSIDERED,
     })
   : undefined;
 const briefService = gateway
@@ -81,6 +93,7 @@ const app = buildApp({
   ...(relevanceService ? { relevanceService } : {}),
   ...(briefService ? { briefService } : {}),
   ...(agentContextService ? { agentContextService } : {}),
+  ...(activityContextService ? { activityContextService } : {}),
   ...(config.AGENT_ADAPTER_TOKEN
     ? { agentAdapterToken: config.AGENT_ADAPTER_TOKEN }
     : {}),

@@ -10,6 +10,7 @@ import {
 import { join } from "node:path";
 import type {
   QueuedAgentEvent,
+  QueuedActivityObservation,
   SessionState,
 } from "./types.js";
 
@@ -20,15 +21,21 @@ function hash(value: string): string {
 export class AdapterStateStore {
   private readonly sessionsDirectory: string;
   private readonly queueDirectory: string;
+  private readonly activityQueueDirectory: string;
 
   constructor(private readonly stateDirectory: string) {
     this.sessionsDirectory = join(stateDirectory, "sessions");
     this.queueDirectory = join(stateDirectory, "queue");
+    this.activityQueueDirectory = join(stateDirectory, "activity-queue");
   }
 
   async initialize(): Promise<void> {
     await mkdir(this.sessionsDirectory, { recursive: true, mode: 0o700 });
     await mkdir(this.queueDirectory, { recursive: true, mode: 0o700 });
+    await mkdir(this.activityQueueDirectory, {
+      recursive: true,
+      mode: 0o700,
+    });
   }
 
   private sessionPath(sessionId: string): string {
@@ -46,6 +53,9 @@ export class AdapterStateStore {
         activeTaskId: null,
         activeTraceIds: [],
         seenTraceIds: [],
+        activeTaskSummary: null,
+        activeTaskFingerprint: null,
+        activeProjectRef: null,
         updatedAt: new Date(0).toISOString(),
       };
     }
@@ -68,6 +78,31 @@ export class AdapterStateStore {
     );
     try {
       await writeFile(path, JSON.stringify(event), {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "EEXIST"
+      ) {
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async enqueueActivity(
+    observation: QueuedActivityObservation,
+  ): Promise<void> {
+    const path = join(
+      this.activityQueueDirectory,
+      `${hash(observation.idempotencyKey)}.json`,
+    );
+    try {
+      await writeFile(path, JSON.stringify(observation), {
         encoding: "utf8",
         mode: 0o600,
         flag: "wx",
@@ -112,6 +147,39 @@ export class AdapterStateStore {
         record,
       ): record is { path: string; event: QueuedAgentEvent } =>
         record !== null,
+    );
+  }
+
+  async readActivityBatch(limit = 100): Promise<
+    Array<{ path: string; observation: QueuedActivityObservation }>
+  > {
+    const names = (await readdir(this.activityQueueDirectory))
+      .filter((name) => name.endsWith(".json"))
+      .sort()
+      .slice(0, limit);
+    const records = await Promise.all(
+      names.map(async (name) => {
+        const path = join(this.activityQueueDirectory, name);
+        try {
+          return {
+            path,
+            observation: JSON.parse(
+              await readFile(path, "utf8"),
+            ) as QueuedActivityObservation,
+          };
+        } catch {
+          await unlink(path).catch(() => undefined);
+          return null;
+        }
+      }),
+    );
+    return records.filter(
+      (
+        record,
+      ): record is {
+        path: string;
+        observation: QueuedActivityObservation;
+      } => record !== null,
     );
   }
 

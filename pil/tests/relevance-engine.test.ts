@@ -244,6 +244,7 @@ describe("Hybrid relevance engine", () => {
         context,
         contextItemId: validId,
         contextType: "goal",
+        approvalStatus: "approved",
         summary: "Build PIL",
         score: 0.03,
         vectorSimilarity: 0.8,

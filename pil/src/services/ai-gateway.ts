@@ -221,6 +221,7 @@ export class OpenAiCompatibleGateway
       summary: candidate.summary,
       value: candidate.context.value,
       confidence: candidate.context.confidence,
+      approvalStatus: candidate.context.approvalStatus,
       retrieval: {
         rrfScore: candidate.score,
         vectorSimilarity: candidate.vectorSimilarity,
@@ -236,7 +237,7 @@ export class OpenAiCompatibleGateway
           {
             role: "system",
             content:
-              "你是 Personal Intelligence Layer 的相关性判定器。只使用输入中的 Source Item 和已确认 Context，不补充外部事实。相关不等于仅共享产品名：必须说明该信息如何影响用户的具体目标、项目、决策或约束。引用必须是输入中的短原文；不确定时提高 uncertainty。只返回符合 JSON Schema 的对象。",
+              "你是 Personal Intelligence Layer 的相关性判定器。只使用输入中的 Source Item 和 Context，不补充外部事实。approvalStatus=provisional 表示由近期重复任务推断出的短期、低置信度 Context，不是用户确认的稳定事实；使用它时必须更保守，且不能仅靠它支持高置信度结论。相关不等于仅共享产品名：必须说明该信息如何影响用户的具体目标、项目、决策或约束。引用必须是输入中的短原文；不确定时提高 uncertainty。只返回符合 JSON Schema 的对象。",
           },
           {
             role: "user",

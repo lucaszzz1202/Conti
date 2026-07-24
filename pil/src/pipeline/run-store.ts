@@ -29,6 +29,11 @@ export interface PipelineStats {
   feedbackDuplicates: number;
   feedbackSkipped: number;
   feedbackFailures: number;
+  activityConsolidationCreated: boolean;
+  activityObservationsEmbedded: number;
+  activityCandidatesActivated: number;
+  activityProvisionalContextsCreated: number;
+  activityConsolidationFailures: number;
 }
 
 export interface PipelineRunStore {

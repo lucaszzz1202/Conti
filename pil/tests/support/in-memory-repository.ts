@@ -73,7 +73,9 @@ function normalizedTerms(value: string): Set<string> {
 }
 
 function statusForApproval(approvalStatus: ApprovalStatus): ContextStatus {
-  return approvalStatus === "approved" ? "active" : "pending";
+  return ["approved", "provisional"].includes(approvalStatus)
+    ? "active"
+    : "pending";
 }
 
 export class InMemoryPilRepository implements PilRepository {
@@ -549,7 +551,7 @@ export class InMemoryPilRepository implements PilRepository {
         (item) =>
           item.userId === userId &&
           item.status === "active" &&
-          item.approvalStatus === "approved" &&
+          ["approved", "provisional"].includes(item.approvalStatus) &&
           item.effectiveFrom <= now &&
           (!item.effectiveTo || item.effectiveTo > now),
       )
@@ -568,13 +570,16 @@ export class InMemoryPilRepository implements PilRepository {
           overlap === 0
             ? null
             : overlap / Math.max(queryTerms.size, candidateTerms.size, 1);
-        const score =
+        const rawScore =
           (vectorSimilarity === null ? 0 : Math.max(0, vectorSimilarity)) +
           (lexicalSimilarity ?? 0);
+        const score =
+          rawScore * (context.approvalStatus === "provisional" ? 0.35 : 1);
         return {
           context,
           contextItemId: context.id,
           contextType: context.contextType,
+          approvalStatus: context.approvalStatus,
           summary: context.summary,
           score,
           vectorSimilarity,

@@ -43,12 +43,15 @@ describe("PostgreSQL migration", () => {
       ORDER BY table_name
     `);
     expect(tables.rows.map((row) => row.table_name)).toEqual([
+      "activity_consolidation_runs",
+      "activity_observations",
       "agent_events",
       "audit_events",
       "brief_deliveries",
       "brief_delivery_items",
       "brief_items",
       "briefs",
+      "context_candidates",
       "context_items",
       "delivery_channels",
       "feedback_signals",

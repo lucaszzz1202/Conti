@@ -7,6 +7,7 @@ interface FileConfig {
   userId?: unknown;
   token?: unknown;
   autoInject?: unknown;
+  observeActivity?: unknown;
   stateDirectory?: unknown;
   resolveTimeoutMs?: unknown;
   eventTimeoutMs?: unknown;
@@ -108,6 +109,10 @@ export async function loadAdapterConfig(
     token,
     autoInject: boolean(
       process.env.PIL_AUTO_INJECT ?? file.autoInject,
+      false,
+    ),
+    observeActivity: boolean(
+      process.env.PIL_OBSERVE_ACTIVITY ?? file.observeActivity,
       false,
     ),
     stateDirectory: resolve(configDirectory, configuredStateDirectory),

@@ -486,7 +486,9 @@ function toVectorLiteral(embedding: number[]): string {
 }
 
 function statusForApproval(approvalStatus: ApprovalStatus): ContextStatus {
-  return approvalStatus === "approved" ? "active" : "pending";
+  return ["approved", "provisional"].includes(approvalStatus)
+    ? "active"
+    : "pending";
 }
 
 function isPostgresError(
@@ -1222,7 +1224,7 @@ export class PostgresPilRepository implements PilRepository {
           FROM context_items
           WHERE user_id = $1
             AND status = 'active'
-            AND approval_status = 'approved'
+            AND approval_status IN ('approved', 'provisional')
             AND effective_from <= CURRENT_TIMESTAMP
             AND (effective_to IS NULL OR effective_to > CURRENT_TIMESTAMP)
         ),
@@ -1251,12 +1253,22 @@ export class PostgresPilRepository implements PilRepository {
         fused AS (
           SELECT
             COALESCE(vector_ranked.id, lexical_ranked.id) AS id,
-            COALESCE(1.0 / (60 + vector_ranked.rank), 0)
-              + COALESCE(1.0 / (60 + lexical_ranked.rank), 0) AS fused_score,
+            (
+              COALESCE(1.0 / (60 + vector_ranked.rank), 0)
+                + COALESCE(1.0 / (60 + lexical_ranked.rank), 0)
+            ) * CASE
+              WHEN eligible.approval_status = 'provisional' THEN 0.35
+              ELSE 1
+            END AS fused_score,
             vector_ranked.similarity AS vector_similarity,
             lexical_ranked.similarity AS lexical_similarity
           FROM vector_ranked
           FULL OUTER JOIN lexical_ranked USING (id)
+          JOIN eligible
+            ON eligible.id = COALESCE(
+              vector_ranked.id,
+              lexical_ranked.id
+            )
         )
         SELECT eligible.*, fused.fused_score,
                fused.vector_similarity, fused.lexical_similarity
@@ -1277,6 +1289,7 @@ export class PostgresPilRepository implements PilRepository {
       context: mapContextItem(row),
       contextItemId: row.id,
       contextType: row.context_type,
+      approvalStatus: row.approval_status,
       summary: row.summary,
       score: Number(row.fused_score),
       vectorSimilarity:

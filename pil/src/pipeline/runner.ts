@@ -18,6 +18,7 @@ export interface PipelineRunnerOptions {
   maxItemsPerRun: number;
   maxEvaluationsPer24Hours: number;
   briefLocalTime: string;
+  activityConsolidationLocalTime?: string;
   feedbackPoller?: PipelineFeedbackPoller;
   now?: () => Date;
 }
@@ -74,6 +75,11 @@ function initialStats(limit: number): PipelineStats {
     feedbackDuplicates: 0,
     feedbackSkipped: 0,
     feedbackFailures: 0,
+    activityConsolidationCreated: false,
+    activityObservationsEmbedded: 0,
+    activityCandidatesActivated: 0,
+    activityProvisionalContextsCreated: 0,
+    activityConsolidationFailures: 0,
   };
 }
 
@@ -176,6 +182,27 @@ export class PipelineRunner {
       }
 
       const local = localDateTime(now, user.timezone);
+      if (
+        this.options.api.consolidateActivity &&
+        local.time >=
+          (this.options.activityConsolidationLocalTime ?? "02:00")
+      ) {
+        try {
+          const consolidation =
+            await this.options.api.consolidateActivity(
+              userId,
+              local.date,
+            );
+          stats.activityConsolidationCreated = consolidation.created;
+          stats.activityObservationsEmbedded = consolidation.embedded;
+          stats.activityCandidatesActivated =
+            consolidation.candidatesActivated;
+          stats.activityProvisionalContextsCreated =
+            consolidation.provisionalContextsCreated;
+        } catch {
+          stats.activityConsolidationFailures += 1;
+        }
+      }
       if (local.time >= this.options.briefLocalTime) {
         const brief = await this.options.api.generateBrief(userId);
         stats.briefCreated = brief.created;
@@ -191,7 +218,8 @@ export class PipelineRunner {
         status !== "budget_exhausted" &&
         (stats.feedFailures > 0 ||
           stats.deliveryFailures > 0 ||
-          stats.feedbackFailures > 0)
+          stats.feedbackFailures > 0 ||
+          stats.activityConsolidationFailures > 0)
       ) {
         status = "partial";
       }

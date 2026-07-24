@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { basename } from "node:path";
 import type {
   AgentEventOutcome,
   AgentEventRelation,
@@ -11,12 +12,14 @@ import type {
   AdapterConfig,
   ExplicitFeedback,
   QueuedAgentEvent,
+  QueuedActivityObservation,
   RuntimeHookInput,
   SessionState,
   SupportedRuntime,
 } from "./types.js";
 
 const HOOK_VERSION = "pil-runtime-adapter-v1";
+const OBSERVATION_VERSION = "pil-activity-observation-v1";
 
 function stringValue(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
@@ -26,6 +29,33 @@ function digest(value: unknown): string {
   return createHash("sha256")
     .update(typeof value === "string" ? value : JSON.stringify(value))
     .digest("hex");
+}
+
+function minimizeTaskSummary(prompt: string): string {
+  return prompt
+    .replace(/```[\s\S]*?```/gu, "[code]")
+    .replace(
+      /\b(?:sk|pk|api)[-_][a-z0-9_-]{12,}\b/giu,
+      "[secret]",
+    )
+    .replace(
+      /\b(bearer|password|passwd|token|secret)\s*[:=]\s*\S+/giu,
+      "$1=[secret]",
+    )
+    .replace(
+      /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/giu,
+      "[email]",
+    )
+    .replace(/\s+/gu, " ")
+    .trim()
+    .slice(0, 500);
+}
+
+function projectRef(input: RuntimeHookInput): string | null {
+  const cwd = stringValue(input.cwd);
+  if (!cwd) return null;
+  const value = basename(cwd).normalize("NFKC").trim();
+  return value ? value.slice(0, 160) : null;
 }
 
 function taskIdFor(
@@ -252,6 +282,64 @@ async function flush(
   }
 }
 
+async function flushActivity(
+  store: AdapterStateStore,
+  client: PilAdapterClient,
+): Promise<void> {
+  const batch = await store.readActivityBatch();
+  if (batch.length === 0) return;
+  if (
+    await client.sendActivityObservations(
+      batch.map((record) => record.observation),
+    )
+  ) {
+    await store.remove(batch.map((record) => record.path));
+  }
+}
+
+async function flushAll(
+  store: AdapterStateStore,
+  client: PilAdapterClient,
+): Promise<void> {
+  await Promise.all([
+    flush(store, client),
+    flushActivity(store, client),
+  ]);
+}
+
+function activityObservation(input: {
+  runtime: SupportedRuntime;
+  state: SessionState;
+  sessionId: string;
+  taskId: string;
+  outcome: QueuedActivityObservation["outcome"];
+  runtimeEvent: string;
+}): QueuedActivityObservation | null {
+  if (!input.state.activeTaskSummary) return null;
+  const fingerprint =
+    input.state.activeTaskFingerprint ??
+    digest(input.state.activeTaskSummary);
+  return {
+    runtime: input.runtime,
+    sessionId: input.sessionId,
+    taskId: input.taskId,
+    idempotencyKey: `pil-activity:${digest([
+      OBSERVATION_VERSION,
+      input.runtime,
+      input.sessionId,
+      input.taskId,
+      fingerprint,
+    ])}`,
+    observedAt: new Date().toISOString(),
+    outcome: input.outcome,
+    taskSummary: input.state.activeTaskSummary,
+    taskFingerprint: fingerprint,
+    projectRef: input.state.activeProjectRef,
+    metadata: { runtimeEvent: input.runtimeEvent },
+    observationVersion: OBSERVATION_VERSION,
+  };
+}
+
 export async function handleRuntimeHook(
   runtime: SupportedRuntime,
   input: RuntimeHookInput,
@@ -289,14 +377,28 @@ export async function handleRuntimeHook(
       );
     }
 
+    const minimizedSummary = config.observeActivity
+      ? minimizeTaskSummary(prompt)
+      : null;
+    const observationState: SessionState = {
+      ...state,
+      activeTaskId: config.observeActivity ? taskId : state.activeTaskId,
+      activeTaskSummary: minimizedSummary,
+      activeTaskFingerprint: minimizedSummary
+        ? digest(minimizedSummary.normalize("NFKC").toLowerCase())
+        : null,
+      activeProjectRef: config.observeActivity
+        ? projectRef(input)
+        : null,
+      updatedAt: new Date().toISOString(),
+    };
+
     if (!config.autoInject) {
       await store.writeSession({
-        ...state,
-        activeTaskId: null,
+        ...observationState,
         activeTraceIds: [],
-        updatedAt: new Date().toISOString(),
       });
-      await flush(store, client);
+      await flushAll(store, client);
       return {};
     }
 
@@ -311,15 +413,15 @@ export async function handleRuntimeHook(
       resolution?.items.filter((item) => !seenTraceIds.has(item.traceId)) ??
       [];
     const nextState: SessionState = {
-      sessionId,
+      ...observationState,
       activeTaskId: items.length > 0 ? taskId : null,
       activeTraceIds: items.map((item) => item.traceId),
       seenTraceIds: [
         ...state.seenTraceIds,
         ...items.map((item) => item.traceId),
       ].slice(-1_000),
-      updatedAt: new Date().toISOString(),
     };
+    if (config.observeActivity) nextState.activeTaskId = taskId;
     await store.writeSession(nextState);
 
     if (resolution && items.length > 0) {
@@ -341,7 +443,7 @@ export async function handleRuntimeHook(
           },
         }),
       );
-      await flush(store, client);
+      await flushAll(store, client);
       return {
         hookSpecificOutput: {
           hookEventName: "UserPromptSubmit",
@@ -352,7 +454,7 @@ export async function handleRuntimeHook(
         },
       };
     }
-    await flush(store, client);
+    await flushAll(store, client);
     return {};
   }
 
@@ -401,49 +503,79 @@ export async function handleRuntimeHook(
   }
 
   if (eventName === "Stop") {
-    if (state.activeTraceIds.length === 0) return {};
-    await store.enqueue(
-      event({
+    if (state.activeTraceIds.length > 0) {
+      await store.enqueue(
+        event({
+          runtime,
+          hookType: "after_turn",
+          traceIds: state.activeTraceIds,
+          sessionId,
+          taskId,
+          relation: "context_used",
+          outcome: null,
+          confidence: 0.7,
+          discriminator: ["stop", taskId],
+          metadata: { runtimeEvent: eventName },
+        }),
+      );
+    }
+    if (config.observeActivity) {
+      const observation = activityObservation({
         runtime,
-        hookType: "after_turn",
-        traceIds: state.activeTraceIds,
+        state,
         sessionId,
         taskId,
-        relation:
-          state.activeTraceIds.length > 0 ? "context_used" : null,
-        outcome: null,
-        confidence: 0.7,
-        discriminator: ["stop", taskId],
-        metadata: { runtimeEvent: eventName },
-      }),
-    );
+        outcome: "unknown",
+        runtimeEvent: eventName,
+      });
+      if (observation) await store.enqueueActivity(observation);
+      await store.writeSession({
+        ...state,
+        activeTaskSummary: null,
+        activeTaskFingerprint: null,
+        activeProjectRef: null,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    await flushAll(store, client);
     return {};
   }
 
   if (eventName === "SessionEnd") {
-    if (state.activeTraceIds.length === 0) {
-      await flush(store, client);
-      return {};
+    if (state.activeTraceIds.length > 0) {
+      await store.enqueue(
+        event({
+          runtime,
+          hookType: "on_task_completed",
+          traceIds: state.activeTraceIds,
+          sessionId,
+          taskId,
+          relation: "context_used",
+          outcome: "unknown",
+          confidence: 0.6,
+          discriminator: ["session-end", input.reason],
+          metadata: {
+            runtimeEvent: eventName,
+            reason: stringValue(input.reason),
+          },
+        }),
+      );
     }
-    await store.enqueue(
-      event({
+    if (config.observeActivity) {
+      const observation = activityObservation({
         runtime,
-        hookType: "on_task_completed",
-        traceIds: state.activeTraceIds,
+        state,
         sessionId,
         taskId,
-        relation:
-          state.activeTraceIds.length > 0 ? "context_used" : null,
-        outcome: "unknown",
-        confidence: 0.6,
-        discriminator: ["session-end", input.reason],
-        metadata: {
-          runtimeEvent: eventName,
-          reason: stringValue(input.reason),
-        },
-      }),
-    );
-    await flush(store, client);
+        outcome:
+          stringValue(input.reason) === "cancelled"
+            ? "cancelled"
+            : "unknown",
+        runtimeEvent: eventName,
+      });
+      if (observation) await store.enqueueActivity(observation);
+    }
+    await flushAll(store, client);
   }
 
   return {};

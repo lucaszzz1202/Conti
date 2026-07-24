@@ -37,6 +37,7 @@ printf '%s\n' \
   "PIL_PIPELINE_MAX_ITEMS_PER_RUN=20" \
   "PIL_PIPELINE_MAX_EVALUATIONS_24H=50" \
   "PIL_PIPELINE_BRIEF_LOCAL_TIME=08:00" \
+  "PIL_PIPELINE_ACTIVITY_LOCAL_TIME=02:00" \
   >"$temporary_directory/pil.env"
 
 jq -n \
@@ -48,6 +49,7 @@ jq -n \
     userId: $userId,
     token: $token,
     autoInject: false,
+    observeActivity: false,
     stateDirectory: ".pil-adapter",
     resolveTimeoutMs: 1500,
     eventTimeoutMs: 500,

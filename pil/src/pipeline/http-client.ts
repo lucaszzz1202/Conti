@@ -1,5 +1,6 @@
 import type {
   Brief,
+  ActivityConsolidationResult,
   RelevanceEvaluation,
   SourceConnection,
   User,
@@ -57,6 +58,10 @@ export interface PipelineApi {
     userId: string,
     briefDate: string,
   ): Promise<DeliveryRunResult>;
+  consolidateActivity?(
+    userId: string,
+    localDate: string,
+  ): Promise<ActivityConsolidationResult>;
 }
 
 export class HttpPipelineApi implements PipelineApi {
@@ -135,6 +140,21 @@ export class HttpPipelineApi implements PipelineApi {
         userId,
       )}/briefs/${encodeURIComponent(briefDate)}/deliver`,
       { method: "POST", body: "{}" },
+    );
+  }
+
+  consolidateActivity(
+    userId: string,
+    localDate: string,
+  ): Promise<ActivityConsolidationResult> {
+    return this.request(
+      `/v1/users/${encodeURIComponent(
+        userId,
+      )}/activity-context/consolidate`,
+      {
+        method: "POST",
+        body: JSON.stringify({ localDate }),
+      },
     );
   }
 }

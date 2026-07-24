@@ -14,6 +14,7 @@ import {
 } from "./domain/errors.js";
 import {
   approvalStatuses,
+  activityRuntimes,
   agentEventOutcomes,
   agentEventRelations,
   agentHookTypes,
@@ -29,6 +30,7 @@ import type { BriefService } from "./services/brief-service.js";
 import type { AgentHookService } from "./services/agent-hook-service.js";
 import type { AgentContextService } from "./services/agent-context-service.js";
 import type { BriefDeliveryService } from "./services/brief-delivery-service.js";
+import type { ActivityContextService } from "./services/activity-context-service.js";
 import {
   type RelevanceService,
 } from "./services/relevance-engine.js";
@@ -186,6 +188,20 @@ const agentHookEventSchema = z
     }
   });
 
+const activityObservationSchema = z.object({
+  runtime: z.enum(activityRuntimes),
+  sessionId: z.string().min(1).max(200),
+  taskId: z.string().min(1).max(200),
+  idempotencyKey: z.string().min(1).max(200),
+  observedAt: dateSchema,
+  outcome: z.enum(agentEventOutcomes),
+  taskSummary: z.string().min(1).max(500),
+  taskFingerprint: z.string().regex(/^[0-9a-f]{64}$/iu),
+  projectRef: z.string().min(1).max(160).nullable().default(null),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  observationVersion: z.string().min(1).max(64),
+});
+
 const resolveAgentContextSchema = z.object({
   runtime: z.enum(["claude-code", "codex"]),
   sessionId: z.string().min(1).max(200),
@@ -226,6 +242,7 @@ export interface BuildAppOptions {
   agentHookService?: AgentHookService;
   agentContextService?: AgentContextService;
   briefDeliveryService?: BriefDeliveryService;
+  activityContextService?: ActivityContextService;
   agentAdapterToken?: string;
   logger?: boolean;
 }
@@ -275,6 +292,15 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       );
     }
     return options.briefDeliveryService;
+  };
+
+  const requireActivityContextService = (): ActivityContextService => {
+    if (!options.activityContextService) {
+      throw new ServiceUnavailableError(
+        "Activity context service is not configured",
+      );
+    }
+    return options.activityContextService;
   };
 
   const assertAgentAdapterAuthorized = (
@@ -433,7 +459,6 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       .parse(request.query);
     const contexts = await repository.listContextItems(userId, {
       status: "active",
-      approvalStatus: "approved",
     });
     return {
       data: await requireRelevanceService().retrieveContexts(
@@ -693,7 +718,6 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
 
       const contexts = await repository.listContextItems(userId, {
         status: "active",
-        approvalStatus: "approved",
       });
       const now = new Date();
       const evaluations = [];
@@ -914,6 +938,48 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       },
     });
   });
+
+  app.post(
+    "/v1/users/:userId/activity-observations",
+    async (request, reply) => {
+      assertAgentAdapterAuthorized(request);
+      const { userId } = userParamsSchema.parse(request.params);
+      await assertUserExists(repository, userId);
+      const input = z
+        .object({
+          observations: z.array(activityObservationSchema).min(1).max(100),
+        })
+        .parse(request.body);
+      const result = await requireActivityContextService().record(
+        userId,
+        input.observations.map((observation) => ({
+          ...observation,
+          observedAt: new Date(observation.observedAt),
+        })),
+      );
+      return reply.code(202).send({ data: result });
+    },
+  );
+
+  app.post(
+    "/v1/users/:userId/activity-context/consolidate",
+    async (request) => {
+      const { userId } = userParamsSchema.parse(request.params);
+      const user = await repository.getUser(userId);
+      if (!user) throw new NotFoundError("User not found");
+      const input = z
+        .object({
+          localDate: briefDateSchema,
+        })
+        .parse(request.body);
+      return {
+        data: await requireActivityContextService().consolidate(
+          user,
+          input.localDate,
+        ),
+      };
+    },
+  );
 
   app.get("/v1/users/:userId/audit-events", async (request) => {
     const { userId } = userParamsSchema.parse(request.params);

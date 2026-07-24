@@ -25,6 +25,7 @@ import type { PilRepository } from "./repositories/pil-repository.js";
 import type { FeedSource } from "./services/feed-source.js";
 import type { BriefService } from "./services/brief-service.js";
 import type { AgentHookService } from "./services/agent-hook-service.js";
+import type { AgentContextService } from "./services/agent-context-service.js";
 import {
   type RelevanceService,
 } from "./services/relevance-engine.js";
@@ -166,6 +167,15 @@ const agentHookEventSchema = z
     }
   });
 
+const resolveAgentContextSchema = z.object({
+  runtime: z.enum(["claude-code", "codex"]),
+  sessionId: z.string().min(1).max(200),
+  taskId: z.string().min(1).max(200),
+  taskText: z.string().min(1).max(8_000),
+  tokenBudget: z.number().int().min(128).max(4_000).default(1_200),
+  maxItems: z.number().int().min(1).max(3).default(3),
+});
+
 function getActor(request: FastifyRequest): Actor {
   const actorId = request.headers["x-actor-id"];
   const rawActorType = request.headers["x-actor-type"];
@@ -195,6 +205,7 @@ export interface BuildAppOptions {
   relevanceService?: RelevanceService;
   briefService?: BriefService;
   agentHookService?: AgentHookService;
+  agentContextService?: AgentContextService;
   logger?: boolean;
 }
 
@@ -225,6 +236,15 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       );
     }
     return options.agentHookService;
+  };
+
+  const requireAgentContextService = (): AgentContextService => {
+    if (!options.agentContextService) {
+      throw new ServiceUnavailableError(
+        "Agent context service is not configured",
+      );
+    }
+    return options.agentContextService;
   };
 
   app.setErrorHandler((error, _request, reply) => {
@@ -717,6 +737,19 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       data: await requireBriefService().getByDate(userId, briefDate),
     };
   });
+
+  app.post(
+    "/v1/users/:userId/agent-context/resolve",
+    async (request) => {
+      const { userId } = userParamsSchema.parse(request.params);
+      const user = await repository.getUser(userId);
+      if (!user) throw new NotFoundError("User not found");
+      const input = resolveAgentContextSchema.parse(request.body);
+      return {
+        data: await requireAgentContextService().resolve(user, input),
+      };
+    },
+  );
 
   app.post("/v1/users/:userId/agent-events", async (request, reply) => {
     const { userId } = userParamsSchema.parse(request.params);

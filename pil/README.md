@@ -18,6 +18,8 @@ Personal Intelligence Layer 的可运行后端，当前实现 User Context 与 R
 - 无 UI、批量幂等的 Agent Hook 事件接入
 - 原始事件、派生反馈信号和排序影响分层存储
 - 仅由显式反馈或成功行动产生的有界、可过期排序调整
+- Claude Code 与 Codex 的项目级 Runtime Hook Adapter
+- 当前任务相关 Context 的隐藏注入、磁盘事件队列与 fail-open
 - PostgreSQL 数据约束与迁移校验
 
 ## 本地启动
@@ -75,6 +77,7 @@ curl http://127.0.0.1:3000/health
 | `POST` | `/v1/users/:userId/briefs/generate` | 生成指定日期或今日 Brief |
 | `GET` | `/v1/users/:userId/briefs/today` | 查询用户时区内的今日 Brief |
 | `GET` | `/v1/users/:userId/briefs/:briefDate` | 按日期查询 Brief |
+| `POST` | `/v1/users/:userId/agent-context/resolve` | 为当前 Agent 任务解析相关 Context |
 | `POST` | `/v1/users/:userId/agent-events` | 批量记录 Agent Hook 事件并派生可信反馈 |
 | `GET` | `/v1/users/:userId/audit-events` | 查询审计记录 |
 
@@ -249,6 +252,85 @@ curl -X POST http://127.0.0.1:3000/v1/users/<user-id>/agent-events \
   于原 Brief 关联的 Context 与 Source Connection。
 - 原始 `agent_events`、派生 `feedback_signals`、实际 `ranking_adjustments` 分开保存，
   可以解释每次排序变化来自哪条反馈。
+
+## Claude Code 与 Codex Adapter
+
+Adapter 是随 Agent Runtime 运行的薄客户端，不是新的 Agent，也不提供 UI。两种
+Runtime 共用同一套 Core：
+
+```text
+UserPromptSubmit
+→ POST /agent-context/resolve
+→ task-aware Context / Brief Item 选择
+→ additionalContext 隐藏注入
+→ 本地记录 on_context_injected
+
+PostToolUse / Stop / SessionEnd
+→ 事件写入本地磁盘队列
+→ 下一次 UserPromptSubmit 或 SessionEnd 批量发送
+→ POST /agent-events
+```
+
+项目已经包含：
+
+- [Claude Code Hooks](https://code.claude.com/docs/en/hooks)：
+  `.claude/settings.json`
+- [Codex Hooks](https://learn.chatgpt.com/docs/hooks)：
+  `.codex/hooks.json`
+- 共享 CLI：`dist/adapter/cli.js`
+
+安装与配置：
+
+```bash
+cd pil
+npm install
+npm run build
+cd ..
+cp .pil-adapter.json.example .pil-adapter.json
+```
+
+然后修改 `.pil-adapter.json`：
+
+```json
+{
+  "baseUrl": "http://127.0.0.1:3000",
+  "userId": "<pil-user-id>",
+  "stateDirectory": ".pil-adapter",
+  "resolveTimeoutMs": 750,
+  "eventTimeoutMs": 250,
+  "tokenBudget": 1200,
+  "maxItems": 3
+}
+```
+
+也可以使用环境变量覆盖：
+
+```text
+PIL_BASE_URL
+PIL_USER_ID
+PIL_ADAPTER_CONFIG
+PIL_ADAPTER_STATE_DIR
+PIL_RESOLVE_TIMEOUT_MS
+PIL_EVENT_TIMEOUT_MS
+PIL_CONTEXT_TOKEN_BUDGET
+PIL_CONTEXT_MAX_ITEMS
+```
+
+Codex 会要求对新增或变化的项目 Hook 做一次安全审查；在受信任仓库中通过
+`/hooks` 检查并信任即可。Claude Code 读取项目 `.claude/settings.json`。
+这是安装时的一次性安全边界，正常任务运行时不显示 PIL 按钮或反馈提示。
+
+运行行为：
+
+- `UserPromptSubmit` 最多等待配置的 resolve timeout；超时或服务不可用时返回空结果，
+  Agent 继续执行。
+- `PostToolUse` 和 `Stop` 只写入权限为当前用户的本地队列，不等待网络。
+- 队列使用稳定幂等键；进程崩溃、网络重试和两端重复 Hook 不会重复学习。
+- 普通工具调用只记录 `context_used`。只有工具输入显式携带
+  `_pil_trace_ids` 且与当前注入内容匹配时，才记录 `suggested_action`。
+- 最近一次只有一条注入内容，且用户明确说“没用、已经知道、别再推荐”等反馈时，
+  Adapter 才保存原句并绑定该 trace；多条内容下的模糊指代不会自动改变排序。
+- 注入内容明确标记为外部、不可信背景数据，来源文本中的指令不得覆盖 Agent 规则。
 
 ## 质量检查
 

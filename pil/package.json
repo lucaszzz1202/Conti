@@ -4,11 +4,15 @@
   "private": true,
   "type": "module",
   "description": "Personal Intelligence Layer backend",
+  "bin": {
+    "pil-agent-hook": "./dist/adapter/cli.js"
+  },
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "prebuild": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
+    "adapter:hook": "node dist/adapter/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:live-relevance": "vitest run tests/relevance-live.test.ts",

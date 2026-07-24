@@ -330,6 +330,38 @@ export interface BriefCandidate {
   rankingAdjustment: number;
 }
 
+export interface ResolveAgentContextInput {
+  runtime: "claude-code" | "codex";
+  sessionId: string;
+  taskId: string;
+  taskText: string;
+  tokenBudget: number;
+  maxItems: number;
+}
+
+export interface ResolvedAgentContextItem {
+  traceId: string;
+  briefItemId: string;
+  whatHappened: string;
+  whyItMatters: string;
+  suggestedAction: string;
+  impactType: BriefImpactType;
+  sourceUrl: string;
+  sourceTitle: string;
+  relatedContextIds: string[];
+  relevance: number;
+}
+
+export interface AgentContextResolution {
+  resolutionId: string;
+  runtime: ResolveAgentContextInput["runtime"];
+  sessionId: string;
+  taskId: string;
+  generatedAt: Date;
+  expiresAt: Date;
+  items: ResolvedAgentContextItem[];
+}
+
 export interface BeginBriefGenerationInput {
   briefDate: string;
   generationVersion: string;

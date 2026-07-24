@@ -1,0 +1,308 @@
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { handleRuntimeHook } from "../src/adapter/runtime-bridge.js";
+import type { AdapterConfig } from "../src/adapter/types.js";
+
+const temporaryDirectories: string[] = [];
+
+async function config(): Promise<AdapterConfig> {
+  const stateDirectory = await mkdtemp(
+    join(tmpdir(), "pil-adapter-test-"),
+  );
+  temporaryDirectories.push(stateDirectory);
+  return {
+    baseUrl: "http://pil.test",
+    userId: "11111111-1111-4111-8111-111111111111",
+    stateDirectory,
+    resolveTimeoutMs: 500,
+    eventTimeoutMs: 500,
+    tokenBudget: 1_200,
+    maxItems: 3,
+  };
+}
+
+afterEach(async () => {
+  vi.unstubAllGlobals();
+  await Promise.all(
+    temporaryDirectories.splice(0).map((directory) =>
+      rm(directory, { recursive: true, force: true }),
+    ),
+  );
+});
+
+function resolution(items = [
+  {
+    traceId: "55555555-5555-4555-8555-555555555555",
+    briefItemId: "44444444-4444-4444-8444-444444444444",
+    whatHappened: "Copilot metrics changed",
+    whyItMatters: "You track developer productivity",
+    suggestedAction: "Review the adoption baseline",
+    impactType: "opportunity",
+    sourceUrl: "https://example.com/copilot",
+    sourceTitle: "Copilot metrics",
+    relatedContextIds: ["22222222-2222-4222-8222-222222222222"],
+    relevance: 0.9,
+  },
+]) {
+  return {
+    data: {
+      resolutionId: "resolution-1",
+      generatedAt: "2026-07-24T03:00:00Z",
+      expiresAt: "2026-07-24T03:30:00Z",
+      items,
+    },
+  };
+}
+
+it.each(["codex", "claude-code"] as const)(
+  "injects hidden context and records delivery for %s",
+  async (runtime) => {
+    const sentEvents: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/agent-context/resolve")) {
+          return new Response(JSON.stringify(resolution()), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        sentEvents.push(JSON.parse(String(init?.body)));
+        return new Response(
+          JSON.stringify({ data: { accepted: 1 } }),
+          { status: 202 },
+        );
+      }),
+    );
+    const adapterConfig = await config();
+    const output = await handleRuntimeHook(
+      runtime,
+      {
+        hook_event_name: "UserPromptSubmit",
+        session_id: "session-1",
+        turn_id: runtime === "codex" ? "turn-1" : undefined,
+        cwd: "/workspace",
+        prompt: "Review our Copilot adoption metrics",
+      },
+      adapterConfig,
+    );
+
+    expect(output).toMatchObject({
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+      },
+    });
+    expect(
+      (
+        output.hookSpecificOutput as {
+          additionalContext: string;
+        }
+      ).additionalContext,
+    ).toContain("<pil_context");
+    expect(sentEvents).toEqual([
+      expect.objectContaining({
+        events: [
+          expect.objectContaining({
+            hookType: "on_context_injected",
+            traceIds: [
+              "55555555-5555-4555-8555-555555555555",
+            ],
+          }),
+        ],
+      }),
+    ]);
+  },
+);
+
+describe("runtime event mapping", () => {
+  it("only treats explicitly trace-linked tool calls as suggested actions", async () => {
+    const eventBatches: Array<{ events: Array<Record<string, unknown>> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).includes("/agent-context/resolve")) {
+          return new Response(JSON.stringify(resolution()), {
+            status: 200,
+          });
+        }
+        eventBatches.push(JSON.parse(String(init?.body)));
+        return new Response("{}", { status: 202 });
+      }),
+    );
+    const adapterConfig = await config();
+    await handleRuntimeHook(
+      "codex",
+      {
+        hook_event_name: "UserPromptSubmit",
+        session_id: "session-1",
+        turn_id: "turn-1",
+        prompt: "Review Copilot",
+      },
+      adapterConfig,
+    );
+    await handleRuntimeHook(
+      "codex",
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "session-1",
+        turn_id: "turn-1",
+        tool_name: "mcp__metrics__review",
+        tool_use_id: "tool-1",
+        tool_input: {
+          _pil_trace_ids: [
+            "55555555-5555-4555-8555-555555555555",
+          ],
+        },
+        tool_response: { ok: true },
+      },
+      adapterConfig,
+    );
+    await handleRuntimeHook(
+      "codex",
+      {
+        hook_event_name: "SessionEnd",
+        session_id: "session-1",
+        reason: "other",
+      },
+      adapterConfig,
+    );
+
+    const toolEvent = eventBatches.flatMap((batch) => batch.events).find(
+      (candidate) => candidate.hookType === "after_tool_call",
+    );
+    expect(toolEvent).toMatchObject({
+      relation: "suggested_action",
+      outcome: "success",
+      confidence: 1,
+    });
+  });
+
+  it("detects explicit feedback against the last injected traces", async () => {
+    const eventBatches: Array<{ events: Array<Record<string, unknown>> }> = [];
+    let resolveCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).includes("/agent-context/resolve")) {
+          resolveCount += 1;
+          return new Response(
+            JSON.stringify(
+              resolveCount === 1 ? resolution() : resolution([]),
+            ),
+            { status: 200 },
+          );
+        }
+        eventBatches.push(JSON.parse(String(init?.body)));
+        return new Response("{}", { status: 202 });
+      }),
+    );
+    const adapterConfig = await config();
+    await handleRuntimeHook(
+      "claude-code",
+      {
+        hook_event_name: "UserPromptSubmit",
+        session_id: "session-2",
+        prompt: "Review Copilot",
+      },
+      adapterConfig,
+    );
+    await handleRuntimeHook(
+      "claude-code",
+      {
+        hook_event_name: "UserPromptSubmit",
+        session_id: "session-2",
+        prompt: "这条和我的目标不相关，没用",
+      },
+      adapterConfig,
+    );
+
+    const explicit = eventBatches.flatMap((batch) => batch.events).find(
+      (candidate) => candidate.explicitSignal === "irrelevant",
+    );
+    expect(explicit).toMatchObject({
+      hookType: "after_turn",
+      relation: "explicit_feedback",
+      evidenceQuote: "这条和我的目标不相关，没用",
+    });
+  });
+
+  it("does not apply ambiguous feedback to multiple injected items", async () => {
+    const eventBatches: Array<{ events: Array<Record<string, unknown>> }> = [];
+    let resolveCount = 0;
+    const secondItem = {
+      ...resolution().data.items[0]!,
+      traceId: "88888888-8888-4888-8888-888888888888",
+      briefItemId: "99999999-9999-4999-8999-999999999999",
+      whatHappened: "A second item changed",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).includes("/agent-context/resolve")) {
+          resolveCount += 1;
+          return new Response(
+            JSON.stringify(
+              resolveCount === 1
+                ? resolution([
+                    resolution().data.items[0]!,
+                    secondItem,
+                  ])
+                : resolution([]),
+            ),
+            { status: 200 },
+          );
+        }
+        eventBatches.push(JSON.parse(String(init?.body)));
+        return new Response("{}", { status: 202 });
+      }),
+    );
+    const adapterConfig = await config();
+    await handleRuntimeHook(
+      "codex",
+      {
+        hook_event_name: "UserPromptSubmit",
+        session_id: "session-ambiguous",
+        turn_id: "turn-1",
+        prompt: "Review both updates",
+      },
+      adapterConfig,
+    );
+    await handleRuntimeHook(
+      "codex",
+      {
+        hook_event_name: "UserPromptSubmit",
+        session_id: "session-ambiguous",
+        turn_id: "turn-2",
+        prompt: "这条没用",
+      },
+      adapterConfig,
+    );
+
+    expect(
+      eventBatches
+        .flatMap((batch) => batch.events)
+        .some((candidate) => candidate.explicitSignal === "irrelevant"),
+    ).toBe(false);
+  });
+
+  it("fails open and retains queued events when PIL is unavailable", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    const adapterConfig = await config();
+    const output = await handleRuntimeHook(
+      "codex",
+      {
+        hook_event_name: "Stop",
+        session_id: "session-offline",
+        turn_id: "turn-offline",
+      },
+      adapterConfig,
+    );
+    expect(output).toEqual({});
+    expect(
+      await readdir(join(adapterConfig.stateDirectory, "queue")),
+    ).toHaveLength(1);
+  });
+});

@@ -5,3 +5,5 @@
 **/dist/
 **/.env
 *.log
+.pil-adapter/
+.pil-adapter.json

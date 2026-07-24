@@ -45,6 +45,7 @@ AI_GATEWAY_API_KEY=<secret>
 EMBEDDING_MODEL=text-embedding-v4
 EMBEDDING_DIMENSIONS=1024
 JUDGE_MODEL=gpt-5.4-mini
+AGENT_ADAPTER_TOKEN=<at-least-32-random-characters>
 ```
 
 未配置网关时，Context 生命周期与 RSS API 仍可运行；检索和相关性评估返回
@@ -80,6 +81,15 @@ curl http://127.0.0.1:3000/health
 | `POST` | `/v1/users/:userId/agent-context/resolve` | 为当前 Agent 任务解析相关 Context |
 | `POST` | `/v1/users/:userId/agent-events` | 批量记录 Agent Hook 事件并派生可信反馈 |
 | `GET` | `/v1/users/:userId/audit-events` | 查询审计记录 |
+
+配置 `AGENT_ADAPTER_TOKEN` 后，两个 Agent Adapter 接口要求：
+
+```text
+Authorization: Bearer <token>
+```
+
+健康检查和其他业务 API 不受该 Token 影响。生产或共享机器必须配置 Token；本地一次性
+开发若未配置，则保持兼容模式。
 
 写请求可以通过请求头标记操作者：
 
@@ -221,6 +231,7 @@ on_task_completed
 ```bash
 curl -X POST http://127.0.0.1:3000/v1/users/<user-id>/agent-events \
   -H 'content-type: application/json' \
+  -H 'authorization: Bearer <adapter-token>' \
   -H 'x-actor-type: agent' \
   -H 'x-actor-id: <runtime-id>' \
   -d '{
@@ -295,6 +306,7 @@ cp .pil-adapter.json.example .pil-adapter.json
 {
   "baseUrl": "http://127.0.0.1:3000",
   "userId": "<pil-user-id>",
+  "token": "<same-as-AGENT_ADAPTER_TOKEN>",
   "stateDirectory": ".pil-adapter",
   "resolveTimeoutMs": 750,
   "eventTimeoutMs": 250,
@@ -308,6 +320,7 @@ cp .pil-adapter.json.example .pil-adapter.json
 ```text
 PIL_BASE_URL
 PIL_USER_ID
+PIL_ADAPTER_TOKEN
 PIL_ADAPTER_CONFIG
 PIL_ADAPTER_STATE_DIR
 PIL_RESOLVE_TIMEOUT_MS
@@ -331,6 +344,52 @@ Codex 会要求对新增或变化的项目 Hook 做一次安全审查；在受�
 - 最近一次只有一条注入内容，且用户明确说“没用、已经知道、别再推荐”等反馈时，
   Adapter 才保存原句并绑定该 trace；多条内容下的模糊指代不会自动改变排序。
 - 注入内容明确标记为外部、不可信背景数据，来源文本中的指令不得覆盖 Agent 规则。
+
+## dev-server 常驻部署
+
+仓库提供一套不公开暴露 PIL API 的部署方式：
+
+```text
+Claude Code / Codex
+→ http://127.0.0.1:37100
+→ launchd 保活的 SSH Tunnel
+→ dev-server 127.0.0.1:3000
+→ systemd --user 保活的 PIL API
+→ PostgreSQL（仅远端 127.0.0.1:5433）
+```
+
+首次安装需要在仓库根目录执行：
+
+```bash
+AI_GATEWAY_API_KEY='<secret>' \
+PIL_USER_ID='<user-id>' \
+./scripts/install-dev-service.sh
+```
+
+安装脚本会：
+
+- 在 `dev-server` 上安装并启用用户级 `pil.service`
+- 将网关密钥与随机 Adapter Token 写入权限为 `0600` 的远端环境文件
+- 在本机安装并加载 `ai.mcd.pil-tunnel` LaunchAgent
+- 生成权限为 `0600` 且被 Git 忽略的 `.pil-adapter.json`
+- 完成迁移、测试、构建和本机隧道健康检查
+
+代码更新后执行：
+
+```bash
+./scripts/deploy-dev-server.sh
+```
+
+常用检查：
+
+```bash
+curl http://127.0.0.1:37100/health
+ssh dev-server 'systemctl --user status pil --no-pager'
+launchctl print "gui/$(id -u)/ai.mcd.pil-tunnel"
+```
+
+服务端只监听回环地址；Adapter 请求还需要 Bearer Token。SSH 断线、API 进程退出和
+机器重启后分别由 launchd、systemd 用户服务和 Docker restart policy 恢复。
 
 ## 质量检查
 

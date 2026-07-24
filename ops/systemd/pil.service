@@ -1,0 +1,29 @@
+[Unit]
+Description=Conti Personal Intelligence Layer API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/pil
+EnvironmentFile=%h/.config/pil/pil.env
+ExecStartPre=/usr/bin/test -f %h/pil/dist/server.js
+ExecStart=/usr/bin/node %h/pil/dist/server.js
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+UMask=0077
+
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectSystem=strict
+ProtectHome=read-only
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=default.target

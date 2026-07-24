@@ -59,6 +59,9 @@ const app = buildApp({
   ...(relevanceService ? { relevanceService } : {}),
   ...(briefService ? { briefService } : {}),
   ...(agentContextService ? { agentContextService } : {}),
+  ...(config.AGENT_ADAPTER_TOKEN
+    ? { agentAdapterToken: config.AGENT_ADAPTER_TOKEN }
+    : {}),
   agentHookService,
   logger: true,
 });

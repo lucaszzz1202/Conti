@@ -15,6 +15,7 @@ async function config(): Promise<AdapterConfig> {
   return {
     baseUrl: "http://pil.test",
     userId: "11111111-1111-4111-8111-111111111111",
+    token: null,
     stateDirectory,
     resolveTimeoutMs: 500,
     eventTimeoutMs: 500,
@@ -116,6 +117,40 @@ it.each(["codex", "claude-code"] as const)(
     ]);
   },
 );
+
+it("sends the configured bearer token to both adapter endpoints", async () => {
+  const authorizationHeaders: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      authorizationHeaders.push(
+        new Headers(init?.headers).get("authorization") ?? "",
+      );
+      if (String(input).includes("/agent-context/resolve")) {
+        return new Response(JSON.stringify(resolution()), { status: 200 });
+      }
+      return new Response("{}", { status: 202 });
+    }),
+  );
+  const adapterConfig = {
+    ...(await config()),
+    token: "secret-token-that-is-at-least-32-chars",
+  };
+  await handleRuntimeHook(
+    "codex",
+    {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "session-auth",
+      turn_id: "turn-auth",
+      prompt: "Review Copilot",
+    },
+    adapterConfig,
+  );
+  expect(authorizationHeaders).toEqual([
+    "Bearer secret-token-that-is-at-least-32-chars",
+    "Bearer secret-token-that-is-at-least-32-chars",
+  ]);
+});
 
 describe("runtime event mapping", () => {
   it("only treats explicitly trace-linked tool calls as suggested actions", async () => {

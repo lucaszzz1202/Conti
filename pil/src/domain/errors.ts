@@ -17,3 +17,7 @@ export class UpstreamError extends Error {
 export class ServiceUnavailableError extends Error {
   override readonly name = "ServiceUnavailableError";
 }
+
+export class AuthenticationError extends Error {
+  override readonly name = "AuthenticationError";
+}

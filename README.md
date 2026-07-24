@@ -20,6 +20,7 @@ Sprint 1 已完成 User Context 核心，Sprint 2 已开始真实信息源接入
 - 同日幂等、来源可追溯的 Daily Intelligence Brief
 - 无 UI 的 Agent Hook 反馈事件、可审计信号与有界排序调整
 - Claude Code 与 Codex 的任务级静默 Context Adapter
+- dev-server 用户级常驻服务、本机自动 SSH Tunnel 与 Adapter Bearer 鉴权
 
 后端代码和启动说明位于 [`pil/`](./pil/)。
 

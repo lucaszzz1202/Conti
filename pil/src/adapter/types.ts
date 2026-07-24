@@ -9,6 +9,7 @@ export type SupportedRuntime = "claude-code" | "codex";
 export interface AdapterConfig {
   baseUrl: string;
   userId: string;
+  token: string | null;
   stateDirectory: string;
   resolveTimeoutMs: number;
   eventTimeoutMs: number;

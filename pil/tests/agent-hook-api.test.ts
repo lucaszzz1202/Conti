@@ -45,6 +45,36 @@ describe("Agent hook API", () => {
     };
   }
 
+  it("requires the configured bearer token", async () => {
+    await app.close();
+    const repository = new InMemoryPilRepository();
+    app = buildApp({
+      repository,
+      agentHookService: new AgentHookService(repository),
+      agentAdapterToken: "test-agent-adapter-token-at-least-32-chars",
+      logger: false,
+    });
+    const userId = await createUser();
+
+    const unauthorized = await app.inject({
+      method: "POST",
+      url: `/v1/users/${userId}/agent-events`,
+      payload: { events: [contextInjectedEvent()] },
+    });
+    expect(unauthorized.statusCode).toBe(401);
+
+    const authorized = await app.inject({
+      method: "POST",
+      url: `/v1/users/${userId}/agent-events`,
+      headers: {
+        authorization:
+          "Bearer test-agent-adapter-token-at-least-32-chars",
+      },
+      payload: { events: [contextInjectedEvent()] },
+    });
+    expect(authorized.statusCode).toBe(202);
+  });
+
   it("accepts a batch and makes retries idempotent", async () => {
     const userId = await createUser();
     const first = await app.inject({

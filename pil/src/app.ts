@@ -1,9 +1,11 @@
+import { timingSafeEqual } from "node:crypto";
 import Fastify, {
   type FastifyInstance,
   type FastifyRequest,
 } from "fastify";
 import { z } from "zod";
 import {
+  AuthenticationError,
   ConflictError,
   NotFoundError,
   ServiceUnavailableError,
@@ -206,6 +208,7 @@ export interface BuildAppOptions {
   briefService?: BriefService;
   agentHookService?: AgentHookService;
   agentContextService?: AgentContextService;
+  agentAdapterToken?: string;
   logger?: boolean;
 }
 
@@ -247,6 +250,24 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     return options.agentContextService;
   };
 
+  const assertAgentAdapterAuthorized = (
+    request: FastifyRequest,
+  ): void => {
+    if (!options.agentAdapterToken) return;
+    const authorization = request.headers.authorization;
+    if (!authorization?.startsWith("Bearer ")) {
+      throw new AuthenticationError("Agent adapter authentication failed");
+    }
+    const supplied = Buffer.from(authorization.slice("Bearer ".length));
+    const expected = Buffer.from(options.agentAdapterToken);
+    if (
+      supplied.length !== expected.length ||
+      !timingSafeEqual(supplied, expected)
+    ) {
+      throw new AuthenticationError("Agent adapter authentication failed");
+    }
+  };
+
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof z.ZodError) {
       return reply.code(400).send({
@@ -259,6 +280,12 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       return reply
         .code(400)
         .send({ error: "VALIDATION_ERROR", message: error.message });
+    }
+    if (error instanceof AuthenticationError) {
+      return reply
+        .code(401)
+        .header("www-authenticate", "Bearer")
+        .send({ error: "UNAUTHORIZED", message: error.message });
     }
     if (error instanceof NotFoundError) {
       return reply
@@ -741,6 +768,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   app.post(
     "/v1/users/:userId/agent-context/resolve",
     async (request) => {
+      assertAgentAdapterAuthorized(request);
       const { userId } = userParamsSchema.parse(request.params);
       const user = await repository.getUser(userId);
       if (!user) throw new NotFoundError("User not found");
@@ -752,6 +780,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   );
 
   app.post("/v1/users/:userId/agent-events", async (request, reply) => {
+    assertAgentAdapterAuthorized(request);
     const { userId } = userParamsSchema.parse(request.params);
     await assertUserExists(repository, userId);
     const input = z

@@ -22,6 +22,17 @@ async function fetchWithTimeout(
 export class PilAdapterClient {
   constructor(private readonly config: AdapterConfig) {}
 
+  private headers(actorId: string): Record<string, string> {
+    return {
+      "content-type": "application/json",
+      "x-actor-type": "agent",
+      "x-actor-id": actorId,
+      ...(this.config.token
+        ? { authorization: `Bearer ${this.config.token}` }
+        : {}),
+    };
+  }
+
   async resolve(input: {
     runtime: SupportedRuntime;
     sessionId: string;
@@ -35,11 +46,7 @@ export class PilAdapterClient {
         )}/agent-context/resolve`,
         {
           method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-actor-type": "agent",
-            "x-actor-id": `pil-${input.runtime}-adapter`,
-          },
+          headers: this.headers(`pil-${input.runtime}-adapter`),
           body: JSON.stringify({
             ...input,
             tokenBudget: this.config.tokenBudget,
@@ -64,11 +71,7 @@ export class PilAdapterClient {
         )}/agent-events`,
         {
           method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-actor-type": "agent",
-            "x-actor-id": "pil-runtime-adapter",
-          },
+          headers: this.headers("pil-runtime-adapter"),
           body: JSON.stringify({ events }),
         },
         this.config.eventTimeoutMs,

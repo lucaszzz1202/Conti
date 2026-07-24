@@ -5,6 +5,7 @@ import type { AdapterConfig } from "./types.js";
 interface FileConfig {
   baseUrl?: unknown;
   userId?: unknown;
+  token?: unknown;
   stateDirectory?: unknown;
   resolveTimeoutMs?: unknown;
   eventTimeoutMs?: unknown;
@@ -67,6 +68,9 @@ export async function loadAdapterConfig(
   const userId =
     process.env.PIL_USER_ID ??
     (typeof file.userId === "string" ? file.userId : null);
+  const token =
+    process.env.PIL_ADAPTER_TOKEN ??
+    (typeof file.token === "string" ? file.token : null);
   if (!baseUrl || !userId) return null;
 
   let normalizedBaseUrl: string;
@@ -94,6 +98,7 @@ export async function loadAdapterConfig(
   return {
     baseUrl: normalizedBaseUrl,
     userId,
+    token,
     stateDirectory: resolve(configDirectory, configuredStateDirectory),
     resolveTimeoutMs: integer(
       process.env.PIL_RESOLVE_TIMEOUT_MS ?? file.resolveTimeoutMs,

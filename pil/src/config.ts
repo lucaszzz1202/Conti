@@ -41,6 +41,7 @@ const envSchema = z.object({
     .min(1)
     .max(168)
     .default(72),
+  AGENT_ADAPTER_TOKEN: z.string().min(32).optional(),
 }).superRefine((value, context) => {
   if (
     (value.AI_GATEWAY_BASE_URL && !value.AI_GATEWAY_API_KEY) ||

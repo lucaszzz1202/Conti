@@ -11,6 +11,7 @@ import type {
 import type { DeliveryStore } from "../src/delivery/delivery-store.js";
 import {
   BriefDeliveryService,
+  renderBriefEmail,
   type EmailSender,
 } from "../src/services/brief-delivery-service.js";
 
@@ -169,6 +170,13 @@ describe("BriefDeliveryService", () => {
     expect(send.mock.calls[0]?.[0].html).toContain(
       "Copilot &lt;metrics&gt; 更新",
     );
+    expect(send.mock.calls[0]?.[0].html).toContain("INTELLIGENCE 01");
+    expect(send.mock.calls[0]?.[0].html).toContain("建议下一步");
+    expect(send.mock.calls[0]?.[0].html).toContain(
+      'href="https://example.com/update?a=1&amp;b=2"',
+    );
+    expect(send.mock.calls[0]?.[0].text).toContain("PIL DAILY BRIEF");
+    expect(send.mock.calls[0]?.[0].text).toContain("2026 年 7 月 24 日");
   });
 
   it("does not attempt external delivery without a configured provider", async () => {
@@ -183,5 +191,15 @@ describe("BriefDeliveryService", () => {
 
     expect(result.providerConfigured).toBe(false);
     expect(result.sent).toEqual([]);
+  });
+
+  it("does not render non-HTTP citation URLs as clickable links", () => {
+    const input = brief();
+    input.items[0]!.citations[0]!.sourceUrl = "javascript:alert(1)";
+
+    const rendered = renderBriefEmail(input, input.items);
+
+    expect(rendered.html).toContain("Example");
+    expect(rendered.html).not.toContain('href="javascript:');
   });
 });

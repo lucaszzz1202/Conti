@@ -134,6 +134,7 @@ class FakeDeliveryStore implements DeliveryStore {
     _userId: string,
     _deliveryId: string,
     providerMessageId: string,
+    _briefItemIds: string[],
   ): Promise<BriefDelivery> {
     return {
       ...this.delivery,
@@ -144,6 +145,12 @@ class FakeDeliveryStore implements DeliveryStore {
   }
   async failDelivery(): Promise<BriefDelivery> {
     return { ...this.delivery, status: "failed" };
+  }
+  async findFeedbackTargetByProviderMessageId() {
+    return null;
+  }
+  async findFeedbackTargetByBriefDate() {
+    return null;
   }
 }
 

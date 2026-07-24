@@ -37,6 +37,24 @@ interface BriefDeliveryRow {
   updated_at: Date;
 }
 
+interface DeliveryFeedbackItemRow {
+  id: string;
+  trace_id: string;
+  rank: number;
+}
+
+export interface DeliveryFeedbackItem {
+  id: string;
+  traceId: string;
+  rank: number;
+}
+
+export interface DeliveryFeedbackTarget {
+  delivery: BriefDelivery;
+  channel: DeliveryChannel;
+  items: DeliveryFeedbackItem[];
+}
+
 function mapChannel(row: DeliveryChannelRow): DeliveryChannel {
   return {
     id: row.id,
@@ -130,12 +148,22 @@ export interface DeliveryStore {
     userId: string,
     deliveryId: string,
     providerMessageId: string,
+    briefItemIds: string[],
   ): Promise<BriefDelivery>;
   failDelivery(
     userId: string,
     deliveryId: string,
     message: string,
   ): Promise<BriefDelivery>;
+  findFeedbackTargetByProviderMessageId(
+    userId: string,
+    providerMessageId: string,
+  ): Promise<DeliveryFeedbackTarget | null>;
+  findFeedbackTargetByBriefDate(
+    userId: string,
+    briefDate: string,
+    destination: string,
+  ): Promise<DeliveryFeedbackTarget | null>;
 }
 
 export class PostgresDeliveryStore implements DeliveryStore {
@@ -320,6 +348,7 @@ export class PostgresDeliveryStore implements DeliveryStore {
     userId: string,
     deliveryId: string,
     providerMessageId: string,
+    briefItemIds: string[],
   ): Promise<BriefDelivery> {
     const client = await this.pool.connect();
     try {
@@ -339,6 +368,20 @@ export class PostgresDeliveryStore implements DeliveryStore {
       );
       const row = result.rows[0];
       if (!row) throw new NotFoundError("Brief delivery not found");
+      await client.query(
+        `
+          INSERT INTO brief_delivery_items (
+            user_id, delivery_id, brief_item_id
+          )
+          SELECT $1, $2, item.id
+          FROM brief_items AS item
+          WHERE item.user_id = $1
+            AND item.brief_id = $3
+            AND item.id = ANY($4::UUID[])
+          ON CONFLICT (delivery_id, brief_item_id) DO NOTHING
+        `,
+        [userId, deliveryId, row.brief_id, briefItemIds],
+      );
       await client.query(
         `
           UPDATE briefs
@@ -380,5 +423,115 @@ export class PostgresDeliveryStore implements DeliveryStore {
     const row = result.rows[0];
     if (!row) throw new NotFoundError("Brief delivery not found");
     return mapDelivery(row);
+  }
+
+  private async feedbackTarget(
+    deliveryRow: BriefDeliveryRow,
+  ): Promise<DeliveryFeedbackTarget | null> {
+    const channelResult = await this.pool.query<DeliveryChannelRow>(
+      `
+        SELECT *
+        FROM delivery_channels
+        WHERE user_id = $1 AND id = $2
+      `,
+      [deliveryRow.user_id, deliveryRow.channel_id],
+    );
+    const channelRow = channelResult.rows[0];
+    if (!channelRow) return null;
+
+    let itemsResult = await this.pool.query<DeliveryFeedbackItemRow>(
+      `
+        SELECT item.id, item.trace_id, item.rank
+        FROM brief_delivery_items AS delivered
+        JOIN brief_items AS item
+          ON item.user_id = delivered.user_id
+          AND item.id = delivered.brief_item_id
+        WHERE delivered.user_id = $1
+          AND delivered.delivery_id = $2
+        ORDER BY item.rank ASC
+      `,
+      [deliveryRow.user_id, deliveryRow.id],
+    );
+    if (itemsResult.rows.length === 0) {
+      itemsResult = await this.pool.query<DeliveryFeedbackItemRow>(
+        `
+          SELECT item.id, item.trace_id, item.rank
+          FROM brief_items AS item
+          JOIN relevance_evaluations AS evaluation
+            ON evaluation.user_id = item.user_id
+            AND evaluation.id = item.relevance_evaluation_id
+          WHERE item.user_id = $1
+            AND item.brief_id = $2
+            AND evaluation.score >= $3
+          ORDER BY item.rank ASC
+          LIMIT $4
+        `,
+        [
+          deliveryRow.user_id,
+          deliveryRow.brief_id,
+          channelRow.minimum_score,
+          channelRow.max_items,
+        ],
+      );
+    }
+    if (itemsResult.rows.length === 0) return null;
+
+    return {
+      delivery: mapDelivery(deliveryRow),
+      channel: mapChannel(channelRow),
+      items: itemsResult.rows.map((row) => ({
+        id: row.id,
+        traceId: row.trace_id,
+        rank: row.rank,
+      })),
+    };
+  }
+
+  async findFeedbackTargetByProviderMessageId(
+    userId: string,
+    providerMessageId: string,
+  ): Promise<DeliveryFeedbackTarget | null> {
+    const result = await this.pool.query<BriefDeliveryRow>(
+      `
+        SELECT *
+        FROM brief_deliveries
+        WHERE user_id = $1
+          AND status = 'sent'
+          AND LOWER(provider_message_id) = LOWER($2)
+        ORDER BY delivered_at DESC
+        LIMIT 2
+      `,
+      [userId, providerMessageId],
+    );
+    if (result.rows.length !== 1) return null;
+    return this.feedbackTarget(result.rows[0] as BriefDeliveryRow);
+  }
+
+  async findFeedbackTargetByBriefDate(
+    userId: string,
+    briefDate: string,
+    destination: string,
+  ): Promise<DeliveryFeedbackTarget | null> {
+    const result = await this.pool.query<BriefDeliveryRow>(
+      `
+        SELECT delivery.*
+        FROM brief_deliveries AS delivery
+        JOIN briefs AS brief
+          ON brief.user_id = delivery.user_id
+          AND brief.id = delivery.brief_id
+        JOIN delivery_channels AS channel
+          ON channel.user_id = delivery.user_id
+          AND channel.id = delivery.channel_id
+        WHERE delivery.user_id = $1
+          AND delivery.status = 'sent'
+          AND brief.brief_date = $2::DATE
+          AND LOWER(channel.destination) = LOWER($3)
+        ORDER BY delivery.delivered_at DESC
+        LIMIT 2
+      `,
+      [userId, briefDate, destination],
+    );
+    if (result.rows.length !== 1) return null;
+    return this.feedbackTarget(result.rows[0] as BriefDeliveryRow);
   }
 }

@@ -166,4 +166,36 @@ describe("PipelineRunner", () => {
     expect(result.status).toBe("budget_exhausted");
     expect(client.evaluate).not.toHaveBeenCalled();
   });
+
+  it("polls email feedback without consuming model budget", async () => {
+    const store = new FakeStore();
+    store.pendingBatches = [[]];
+    const client = api();
+    const pollUser = vi.fn(async () => ({
+      messagesScanned: 1,
+      repliesMatched: 1,
+      feedbackRecorded: 1,
+      duplicates: 0,
+      skippedUnauthorized: 0,
+      skippedUnmatched: 0,
+      skippedUnrecognized: 0,
+      skippedAmbiguous: 0,
+    }));
+    const runner = new PipelineRunner({
+      store,
+      api: client.value,
+      feedbackPoller: { pollUser },
+      maxItemsPerRun: 20,
+      maxEvaluationsPer24Hours: 50,
+      briefLocalTime: "23:59",
+      now: () => new Date("2026-07-24T07:00:00Z"),
+    });
+
+    const result = await runner.runUser(user.id);
+
+    expect(pollUser).toHaveBeenCalledWith(user.id);
+    expect(result.stats.feedbackRecorded).toBe(1);
+    expect(result.stats.judgeCalls).toBe(0);
+    expect(client.evaluate).not.toHaveBeenCalled();
+  });
 });

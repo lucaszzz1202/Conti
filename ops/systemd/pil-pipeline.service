@@ -9,7 +9,7 @@ Type=oneshot
 WorkingDirectory=%h/pil
 EnvironmentFile=%h/.config/pil/pil.env
 ExecStartPre=/usr/bin/curl --fail --silent --show-error http://127.0.0.1:3000/health
-ExecStart=/usr/bin/node %h/pil/dist/pipeline/cli.js
+ExecStart=/usr/bin/node --use-env-proxy %h/pil/dist/pipeline/cli.js
 TimeoutStartSec=15min
 UMask=0077
 

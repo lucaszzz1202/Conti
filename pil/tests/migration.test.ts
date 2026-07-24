@@ -46,6 +46,7 @@ describe("PostgreSQL migration", () => {
       "agent_events",
       "audit_events",
       "brief_deliveries",
+      "brief_delivery_items",
       "brief_items",
       "briefs",
       "context_items",

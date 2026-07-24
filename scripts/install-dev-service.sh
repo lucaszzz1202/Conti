@@ -74,9 +74,19 @@ scp \
 ssh dev-server "
   set -euo pipefail
   mkdir -p '$remote_config' /home/opsuser/.config/systemd/user
-  if [[ -f '$remote_config/pil.env' ]] &&
-     ! grep -q '^SMTP_HOST=' /tmp/pil.env; then
-    grep '^SMTP_' '$remote_config/pil.env' >> /tmp/pil.env
+  if [[ -f '$remote_config/pil.env' ]]; then
+    if ! grep -q '^SMTP_HOST=' /tmp/pil.env; then
+      grep '^SMTP_' '$remote_config/pil.env' >> /tmp/pil.env || true
+    fi
+    if ! grep -q '^AGENTMAIL_API_KEY=' /tmp/pil.env; then
+      grep '^AGENTMAIL_' '$remote_config/pil.env' >> /tmp/pil.env || true
+    fi
+    if ! grep -q '^PIL_FEEDBACK_' /tmp/pil.env; then
+      grep '^PIL_FEEDBACK_' '$remote_config/pil.env' >> /tmp/pil.env || true
+    fi
+    if ! grep -q '^HTTPS_PROXY=' /tmp/pil.env; then
+      grep '^HTTPS_PROXY=' '$remote_config/pil.env' >> /tmp/pil.env || true
+    fi
   fi
   install -m 600 /tmp/pil.env '$remote_config/pil.env'
   install -m 644 /tmp/pil.service /home/opsuser/.config/systemd/user/pil.service

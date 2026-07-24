@@ -6,6 +6,11 @@ import type {
   PipelineRunStore,
   PipelineStats,
 } from "./run-store.js";
+import type { EmailReplyFeedbackResult } from "../services/email-reply-feedback-service.js";
+
+export interface PipelineFeedbackPoller {
+  pollUser(userId: string): Promise<EmailReplyFeedbackResult>;
+}
 
 export interface PipelineRunnerOptions {
   store: PipelineRunStore;
@@ -13,6 +18,7 @@ export interface PipelineRunnerOptions {
   maxItemsPerRun: number;
   maxEvaluationsPer24Hours: number;
   briefLocalTime: string;
+  feedbackPoller?: PipelineFeedbackPoller;
   now?: () => Date;
 }
 
@@ -62,6 +68,12 @@ function initialStats(limit: number): PipelineStats {
     briefCreated: false,
     deliveriesSent: 0,
     deliveryFailures: 0,
+    feedbackMessagesScanned: 0,
+    feedbackRepliesMatched: 0,
+    feedbackRecorded: 0,
+    feedbackDuplicates: 0,
+    feedbackSkipped: 0,
+    feedbackFailures: 0,
   };
 }
 
@@ -92,6 +104,23 @@ export class PipelineRunner {
     try {
       runId = await this.options.store.start(userId);
       const user = await this.options.api.getUser(userId);
+      if (this.options.feedbackPoller) {
+        try {
+          const feedback =
+            await this.options.feedbackPoller.pollUser(userId);
+          stats.feedbackMessagesScanned = feedback.messagesScanned;
+          stats.feedbackRepliesMatched = feedback.repliesMatched;
+          stats.feedbackRecorded = feedback.feedbackRecorded;
+          stats.feedbackDuplicates = feedback.duplicates;
+          stats.feedbackSkipped =
+            feedback.skippedUnauthorized +
+            feedback.skippedUnmatched +
+            feedback.skippedUnrecognized +
+            feedback.skippedAmbiguous;
+        } catch {
+          stats.feedbackFailures += 1;
+        }
+      }
       const connections = await this.options.api.listConnections(userId);
       for (const connection of connections) {
         if (connection.status === "revoked") continue;
@@ -160,7 +189,9 @@ export class PipelineRunner {
 
       if (
         status !== "budget_exhausted" &&
-        (stats.feedFailures > 0 || stats.deliveryFailures > 0)
+        (stats.feedFailures > 0 ||
+          stats.deliveryFailures > 0 ||
+          stats.feedbackFailures > 0)
       ) {
         status = "partial";
       }

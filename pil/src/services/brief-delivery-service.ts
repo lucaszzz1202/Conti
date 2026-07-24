@@ -366,6 +366,7 @@ export class BriefDeliveryService {
             user.id,
             pending.delivery.id,
             sent.messageId,
+            items.map((item) => item.id),
           ),
         );
       } catch (error) {

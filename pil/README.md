@@ -16,6 +16,7 @@ Personal Intelligence Layer 的可运行后端，当前实现 User Context 与 R
 - 基于历史 Source Item 向量近邻的 Novelty 计算
 - 同日幂等、逐条可追溯的 Daily Intelligence Brief
 - 用户配置的 Email 投递渠道、发送去重与失败重试
+- AgentMail 自然邮件回复、Brief 精确关联与确定性反馈解析
 - 两小时增量 Pipeline、Judge 前置过滤与滚动预算熔断
 - 无 UI、批量幂等的 Agent Hook 事件接入
 - 原始事件、派生反馈信号和排序影响分层存储
@@ -220,6 +221,26 @@ Evidence-backed Relevance Evaluations
 Brief 默认不注入正在进行的 Agent 任务。用户通过 `delivery_channels` 配置 Email
 收件地址、当地发送时间、最低分数和最多条数。发送结果写入 `brief_deliveries`；
 同一 Brief 与渠道只成功发送一次，失败最多重试三次。SMTP 凭据只存在部署环境。
+
+配置 AgentMail API 后，两小时 Pipeline 会同时轮询最近 7 天的收到邮件。它优先通过
+`In-Reply-To` 关联原 Brief 投递；如果邮件服务商重写了 Message-ID，则利用 AgentMail
+已发送消息中保留的原始 `message-id` 做映射。用户回复只读取 AgentMail 提供的
+`extracted_text`，不把 Outlook 引用历史误当成反馈。
+
+```text
+AGENTMAIL_API_KEY=<secret>
+AGENTMAIL_INBOX_ID=pil-brief@agentmail.to
+PIL_FEEDBACK_REPLY_LOOKBACK_DAYS=7
+```
+
+如果部署机出口被 AgentMail 的 CDN 拒绝，可以通过现有 SSH Tunnel 将本机 HTTP
+代理反向转发到部署机的 `127.0.0.1`，并仅为 Pipeline 设置 `HTTPS_PROXY`。不需要
+开放公网 Webhook；本机离线期间的回复会在恢复连接后由回看窗口补处理。
+
+首版以规则识别 `useful / irrelevant / already_known / duplicate / correction /
+mute_requested`，不调用模型。发件人必须与该 Brief 渠道的收件地址一致；多条 Brief
+没有明确编号时不会把模糊评价应用到全部条目。同一邮件通过 Agent Event
+`idempotencyKey` 去重。
 
 示例：
 

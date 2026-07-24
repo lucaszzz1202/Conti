@@ -23,6 +23,12 @@ export interface PipelineStats {
   briefCreated: boolean;
   deliveriesSent: number;
   deliveryFailures: number;
+  feedbackMessagesScanned: number;
+  feedbackRepliesMatched: number;
+  feedbackRecorded: number;
+  feedbackDuplicates: number;
+  feedbackSkipped: number;
+  feedbackFailures: number;
 }
 
 export interface PipelineRunStore {

@@ -22,6 +22,8 @@
     <string>ServerAliveCountMax=3</string>
     <string>-L</string>
     <string>127.0.0.1:37100:127.0.0.1:3000</string>
+    <string>-R</string>
+    <string>127.0.0.1:37897:127.0.0.1:7897</string>
     <string>dev-server</string>
   </array>
   <key>RunAtLoad</key>

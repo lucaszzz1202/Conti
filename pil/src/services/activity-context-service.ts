@@ -4,12 +4,14 @@ import type {
   ActivityObservation,
   ActivityObservationInput,
   ContextCandidate,
+  ContextCandidateDirectiveAction,
   ContextCandidateDirectiveInput,
   ContextCandidateDirectiveResult,
   ContextCandidateType,
   ContextItem,
   User,
 } from "../domain/types.js";
+import { NotFoundError } from "../domain/errors.js";
 import type {
   ActivityContextStore,
   ContextCandidateUpsertInput,
@@ -424,6 +426,137 @@ export class ActivityContextService {
       }
     }
     return results;
+  }
+
+  async applyControlDecision(
+    user: User,
+    candidateId: string,
+    action: ContextCandidateDirectiveAction,
+    now = new Date(),
+  ): Promise<ContextCandidateDirectiveResult> {
+    let candidate = await this.options.store.findCandidateById(
+      user.id,
+      candidateId,
+    );
+    if (!candidate) throw new NotFoundError("Context candidate not found");
+    const idempotencyKey = `control:${action}:${candidate.id}`;
+    const signalCreated =
+      await this.options.store.recordCandidateSignal(user.id, {
+        candidateId: candidate.id,
+        signalType:
+          action === "approve" ? "explicit_approve" : "explicit_reject",
+        polarity: "decisive",
+        weight: action === "approve" ? 1 : -1,
+        sourceType: "user_directive",
+        idempotencyKey,
+        evidence: {
+          surface: "control_plane",
+          action,
+          decidedAt: now.toISOString(),
+        },
+      });
+    if (!signalCreated) {
+      const current = await this.options.store.findCandidateById(
+        user.id,
+        candidate.id,
+      );
+      return {
+        action,
+        created: false,
+        candidateId: current?.id ?? candidate.id,
+        candidateStatus: current?.status ?? candidate.status,
+        contextItemId: current?.contextItemId ?? candidate.contextItemId,
+      };
+    }
+
+    try {
+      const contexts = await this.options.repository.listContextItems(
+        user.id,
+        {},
+      );
+      const linkedContextId = candidate.contextItemId;
+      const currentContext = linkedContextId
+        ? contexts.find((context) => context.id === linkedContextId)
+        : undefined;
+      if (action === "reject") {
+        if (
+          currentContext &&
+          ["active", "pending"].includes(currentContext.status)
+        ) {
+          await this.options.repository.revokeContextItem(
+            user.id,
+            currentContext.id,
+            { type: "user", id: "pil-control-plane" },
+          );
+        }
+        candidate = await this.options.store.updateCandidateDecision(
+          user.id,
+          candidate.id,
+          { status: "rejected", decidedAt: now },
+        );
+      } else {
+        candidate = await this.options.store.updateCandidateDecision(
+          user.id,
+          candidate.id,
+          {
+            status: "approved",
+            confidence: 1,
+            decidedAt: now,
+          },
+        );
+        const contextInput = {
+          value: {
+            ...contextValue(candidate),
+            provisional: false,
+            explicitControlDecision: true,
+          },
+          summary: candidate.summary,
+          sourceType: "user" as const,
+          sourceRef: `activity-candidate:${candidate.id}`,
+          confidence: 1,
+          approvalStatus: "approved" as const,
+          effectiveFrom: now,
+          effectiveTo: null,
+        };
+        const context =
+          currentContext &&
+          ["active", "pending"].includes(currentContext.status)
+            ? await this.options.repository.supersedeContextItem(
+                user.id,
+                currentContext.id,
+                contextInput,
+                { type: "user", id: "pil-control-plane" },
+              )
+            : await this.options.repository.createContextItem(
+                user.id,
+                {
+                  contextType: candidate.candidateType,
+                  key: candidate.candidateKey,
+                  ...contextInput,
+                },
+                { type: "user", id: "pil-control-plane" },
+              );
+        await this.options.store.linkCandidateContext(
+          user.id,
+          candidate.id,
+          context.id,
+        );
+        candidate = { ...candidate, contextItemId: context.id };
+      }
+      return {
+        action,
+        created: true,
+        candidateId: candidate.id,
+        candidateStatus: candidate.status,
+        contextItemId: candidate.contextItemId,
+      };
+    } catch (error) {
+      await this.options.store.removeCandidateSignal(
+        user.id,
+        idempotencyKey,
+      );
+      throw error;
+    }
   }
 
   async consolidate(

@@ -4,6 +4,7 @@ import { createPool } from "./db/pool.js";
 import { PostgresPilRepository } from "./repositories/postgres-pil-repository.js";
 import { PostgresActivityContextStore } from "./repositories/activity-context-store.js";
 import { PostgresContextUsageStore } from "./repositories/context-usage-store.js";
+import { PostgresControlPlaneStore } from "./repositories/control-plane-store.js";
 import { OpenAiCompatibleGateway } from "./services/ai-gateway.js";
 import { AgentHookService } from "./services/agent-hook-service.js";
 import { AgentContextService } from "./services/agent-context-service.js";
@@ -12,6 +13,7 @@ import { HttpFeedSource } from "./services/feed-source.js";
 import { HybridRelevanceService } from "./services/relevance-engine.js";
 import { ActivityContextService } from "./services/activity-context-service.js";
 import { TaskContextService } from "./services/task-context-service.js";
+import { ControlPlaneService } from "./services/control-plane-service.js";
 import { PostgresDeliveryStore } from "./delivery/delivery-store.js";
 import {
   BriefDeliveryService,
@@ -96,6 +98,14 @@ const taskContextService = relevanceService
       usageStore: new PostgresContextUsageStore(pool),
     })
   : undefined;
+const controlPlaneService =
+  config.PIL_CONTROL_USER_ID && activityContextService
+    ? new ControlPlaneService({
+        repository,
+        store: new PostgresControlPlaneStore(pool),
+        activityContextService,
+      })
+    : undefined;
 const app = buildApp({
   repository,
   feedSource,
@@ -104,6 +114,12 @@ const app = buildApp({
   ...(agentContextService ? { agentContextService } : {}),
   ...(activityContextService ? { activityContextService } : {}),
   ...(taskContextService ? { taskContextService } : {}),
+  ...(controlPlaneService && config.PIL_CONTROL_USER_ID
+    ? {
+        controlPlaneService,
+        controlUserId: config.PIL_CONTROL_USER_ID,
+      }
+    : {}),
   ...(config.AGENT_ADAPTER_TOKEN
     ? { agentAdapterToken: config.AGENT_ADAPTER_TOKEN }
     : {}),

@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import Fastify, {
   type FastifyInstance,
   type FastifyRequest,
@@ -34,6 +34,8 @@ import type { AgentContextService } from "./services/agent-context-service.js";
 import type { BriefDeliveryService } from "./services/brief-delivery-service.js";
 import type { ActivityContextService } from "./services/activity-context-service.js";
 import type { TaskContextService } from "./services/task-context-service.js";
+import type { ControlPlaneService } from "./services/control-plane-service.js";
+import { renderControlPage } from "./control/control-page.js";
 import {
   type RelevanceService,
 } from "./services/relevance-engine.js";
@@ -243,6 +245,20 @@ const taskContextOutcomeSchema = z.object({
   reportedAt: dateSchema,
 });
 
+const controlContextParamsSchema = z.object({ contextItemId: uuidSchema });
+const controlCandidateParamsSchema = z.object({ candidateId: uuidSchema });
+const controlDecisionSchema = z.object({
+  action: z.enum(contextCandidateDirectiveActions),
+});
+const controlCreateContextSchema = z.object({
+  contextType: z.enum(contextTypes),
+  key: z.string().min(1).max(160),
+  value: z.unknown().default({}),
+  summary: z.string().min(1).max(4_000),
+  confidence: z.number().min(0).max(1).default(1),
+  effectiveTo: dateSchema.nullable().optional(),
+});
+
 function getActor(request: FastifyRequest): Actor {
   const actorId = request.headers["x-actor-id"];
   const rawActorType = request.headers["x-actor-type"];
@@ -276,6 +292,8 @@ export interface BuildAppOptions {
   briefDeliveryService?: BriefDeliveryService;
   activityContextService?: ActivityContextService;
   taskContextService?: TaskContextService;
+  controlPlaneService?: ControlPlaneService;
+  controlUserId?: string;
   agentAdapterToken?: string;
   logger?: boolean;
 }
@@ -283,6 +301,12 @@ export interface BuildAppOptions {
 export function buildApp(options: BuildAppOptions): FastifyInstance {
   const app = Fastify({ logger: options.logger ?? false });
   const { repository } = options;
+  const controlSession = options.controlPlaneService && options.controlUserId
+    ? {
+        session: randomBytes(32).toString("hex"),
+        csrf: randomBytes(32).toString("hex"),
+      }
+    : null;
 
   const requireRelevanceService = (): RelevanceService => {
     if (!options.relevanceService) {
@@ -363,6 +387,50 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     }
   };
 
+  const secureEqual = (supplied: string | undefined, expected: string): boolean => {
+    if (!supplied) return false;
+    const suppliedBuffer = Buffer.from(supplied);
+    const expectedBuffer = Buffer.from(expected);
+    return (
+      suppliedBuffer.length === expectedBuffer.length &&
+      timingSafeEqual(suppliedBuffer, expectedBuffer)
+    );
+  };
+
+  const requireControlService = (): ControlPlaneService => {
+    if (!options.controlPlaneService || !options.controlUserId || !controlSession) {
+      throw new ServiceUnavailableError("Control plane is not configured");
+    }
+    return options.controlPlaneService;
+  };
+
+  const requireControlAuthorized = (request: FastifyRequest): void => {
+    if (!controlSession) {
+      throw new ServiceUnavailableError("Control plane is not configured");
+    }
+    const cookies = Object.fromEntries(
+      (request.headers.cookie ?? "")
+        .split(";")
+        .map((part) => part.trim().split("=", 2))
+        .filter(([key, value]) => Boolean(key && value)),
+    );
+    const rawCsrf = request.headers["x-pil-control-csrf"];
+    const suppliedCsrf = Array.isArray(rawCsrf) ? rawCsrf[0] : rawCsrf;
+    if (
+      !secureEqual(cookies.pil_control_session, controlSession.session) ||
+      !secureEqual(suppliedCsrf, controlSession.csrf)
+    ) {
+      throw new AuthenticationError("Control plane authentication failed");
+    }
+  };
+
+  const getControlUser = async () => {
+    requireControlService();
+    const user = await repository.getUser(options.controlUserId!);
+    if (!user) throw new NotFoundError("Control plane user not found");
+    return user;
+  };
+
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof z.ZodError) {
       return reply.code(400).send({
@@ -425,6 +493,74 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       .code(500)
       .send({ error: "INTERNAL_ERROR", message: "Unexpected server error" });
   });
+
+  app.get("/control", async (_request, reply) => {
+    requireControlService();
+    reply
+      .header(
+        "content-security-policy",
+        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+      )
+      .header("x-frame-options", "DENY")
+      .header("referrer-policy", "no-referrer")
+      .header("cache-control", "no-store")
+      .header("set-cookie", `pil_control_session=${controlSession!.session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400`)
+      .type("text/html; charset=utf-8");
+    return renderControlPage(controlSession!.csrf);
+  });
+
+  app.get("/v1/control/snapshot", async (request) => {
+    requireControlAuthorized(request);
+    const user = await getControlUser();
+    return { data: await requireControlService().snapshot(user) };
+  });
+
+  app.post("/v1/control/contexts", async (request, reply) => {
+    requireControlAuthorized(request);
+    const user = await getControlUser();
+    const input = controlCreateContextSchema.parse(request.body);
+    const context = await requireControlService().createContext(user, {
+      contextType: input.contextType,
+      key: input.key,
+      value: input.value,
+      summary: input.summary,
+      sourceType: "user",
+      sourceRef: "control-plane",
+      confidence: input.confidence,
+      approvalStatus: "approved",
+      effectiveFrom: new Date(),
+      effectiveTo: input.effectiveTo ? new Date(input.effectiveTo) : null,
+    });
+    return reply.code(201).send({ data: context });
+  });
+
+  app.delete("/v1/control/contexts/:contextItemId", async (request) => {
+    requireControlAuthorized(request);
+    const { contextItemId } = controlContextParamsSchema.parse(request.params);
+    const user = await getControlUser();
+    return {
+      data: await requireControlService().revokeContext(user, contextItemId),
+    };
+  });
+
+  app.post(
+    "/v1/control/candidates/:candidateId/decision",
+    async (request) => {
+      requireControlAuthorized(request);
+      const { candidateId } = controlCandidateParamsSchema.parse(
+        request.params,
+      );
+      const { action } = controlDecisionSchema.parse(request.body);
+      const user = await getControlUser();
+      return {
+        data: await requireControlService().decideCandidate(
+          user,
+          candidateId,
+          action,
+        ),
+      };
+    },
+  );
 
   app.get("/health", async () => ({ status: "ok" }));
 

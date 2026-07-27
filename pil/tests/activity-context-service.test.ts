@@ -172,6 +172,15 @@ class MemoryActivityStore implements ActivityContextStore {
     );
   }
 
+  async findCandidateById(userId: string, candidateId: string) {
+    return structuredClone(
+      this.candidates.find(
+        (candidate) =>
+          candidate.userId === userId && candidate.id === candidateId,
+      ) ?? null,
+    );
+  }
+
   async updateCandidateDecision(
     userId: string,
     candidateId: string,
@@ -577,5 +586,58 @@ describe("ActivityContextService", () => {
     });
     expect(active).toHaveLength(0);
     expect(store.candidates[0]?.status).toBe("rejected");
+  });
+
+  it("turns a provisional candidate into approved Context from the control plane", async () => {
+    const { repository, user, store, service } = await setup();
+    await service.record(user.id, [
+      observation({
+        key: "one",
+        at: "2026-07-23T03:00:00Z",
+        projectRef: "Conti",
+      }),
+      observation({
+        key: "two",
+        at: "2026-07-24T03:00:00Z",
+        projectRef: "Conti",
+      }),
+    ]);
+    await service.consolidate(
+      user,
+      "2026-07-24",
+      new Date("2026-07-24T10:00:00Z"),
+    );
+    const candidateId = store.candidates[0]!.id;
+
+    const approved = await service.applyControlDecision(
+      user,
+      candidateId,
+      "approve",
+      new Date("2026-07-25T03:00:00Z"),
+    );
+    const duplicate = await service.applyControlDecision(
+      user,
+      candidateId,
+      "approve",
+      new Date("2026-07-25T03:01:00Z"),
+    );
+    const contexts = await repository.listContextItems(user.id, {});
+
+    expect(approved).toMatchObject({
+      created: true,
+      candidateStatus: "approved",
+    });
+    expect(duplicate).toMatchObject({
+      created: false,
+      candidateStatus: "approved",
+    });
+    expect(contexts.filter((context) => context.status === "active")).toEqual([
+      expect.objectContaining({
+        approvalStatus: "approved",
+        sourceType: "user",
+        confidence: 1,
+        effectiveTo: null,
+      }),
+    ]);
   });
 });

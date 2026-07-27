@@ -26,6 +26,7 @@ Sprint 1 已完成 User Context 核心，Sprint 2 已开始真实信息源接入
 - Claude Code / Codex 最小化任务观察、每日聚合与 14 天短期 Context Candidate
 - Candidate 续期/衰减、弱反馈证据账本与显式“记住/忘掉”生命周期
 - Claude Code / Codex 按需 MCP Context 检索、Exposure 与低置信使用归因
+- 本地 SSH Tunnel 内的 PIL Control Plane，可管理 Context、Candidate 与使用反馈
 
 后端代码和启动说明位于 [`pil/`](./pil/)。
 

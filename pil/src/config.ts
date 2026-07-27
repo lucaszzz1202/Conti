@@ -54,6 +54,7 @@ const envSchema = z.object({
     .max(168)
     .default(72),
   AGENT_ADAPTER_TOKEN: z.string().min(32).optional(),
+  PIL_CONTROL_USER_ID: z.string().uuid().optional(),
   SMTP_HOST: z.string().min(1).optional(),
   SMTP_PORT: z.coerce.number().int().min(1).max(65_535).default(587),
   SMTP_SECURE: z

@@ -81,6 +81,10 @@ export interface ActivityContextStore {
     userId: string,
     candidateKey: string,
   ): Promise<ContextCandidate | null>;
+  findCandidateById(
+    userId: string,
+    candidateId: string,
+  ): Promise<ContextCandidate | null>;
   updateCandidateDecision(
     userId: string,
     candidateId: string,
@@ -493,6 +497,21 @@ export class PostgresActivityContextStore implements ActivityContextStore {
         WHERE user_id = $1 AND candidate_key = $2
       `,
       [userId, candidateKey],
+    );
+    return result.rows[0] ? mapCandidate(result.rows[0]) : null;
+  }
+
+  async findCandidateById(
+    userId: string,
+    candidateId: string,
+  ): Promise<ContextCandidate | null> {
+    const result = await this.pool.query<ContextCandidateRow>(
+      `
+        SELECT *
+        FROM context_candidates
+        WHERE user_id = $1 AND id = $2
+      `,
+      [userId, candidateId],
     );
     return result.rows[0] ? mapCandidate(result.rows[0]) : null;
   }

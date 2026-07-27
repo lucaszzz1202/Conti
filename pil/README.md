@@ -432,6 +432,12 @@ Codex 会要求对新增或变化的项目 Hook 做一次安全审查；在受�
 
 仓库提供一套不公开暴露 PIL API 的部署方式：
 
+配置 `PIL_CONTROL_USER_ID` 后，管理台位于
+`http://127.0.0.1:37100/control`。它只管理服务端绑定的单一用户，不接受浏览器
+传入 `userId`，并提供 Context 新增/撤销、Candidate 批准/拒绝、MCP Exposure 与
+Outcome 查询。页面使用 Session Cookie、CSRF Header、CSP 与禁止 iframe 嵌入；
+服务仍只监听 dev-server 的 `127.0.0.1`，不对公网开放。
+
 ```text
 Claude Code / Codex
 → http://127.0.0.1:37100

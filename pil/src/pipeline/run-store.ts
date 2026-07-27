@@ -33,6 +33,10 @@ export interface PipelineStats {
   activityObservationsEmbedded: number;
   activityCandidatesActivated: number;
   activityProvisionalContextsCreated: number;
+  activityContextVersionsRefreshed: number;
+  activityCandidatesExpired: number;
+  activityProvisionalContextsExpired: number;
+  activityFeedbackEvidenceApplied: number;
   activityConsolidationFailures: number;
 }
 

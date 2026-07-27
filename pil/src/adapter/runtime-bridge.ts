@@ -13,6 +13,7 @@ import type {
   ExplicitFeedback,
   QueuedAgentEvent,
   QueuedActivityObservation,
+  QueuedContextCandidateDirective,
   RuntimeHookInput,
   SessionState,
   SupportedRuntime,
@@ -20,6 +21,7 @@ import type {
 
 const HOOK_VERSION = "pil-runtime-adapter-v1";
 const OBSERVATION_VERSION = "pil-activity-observation-v1";
+const DIRECTIVE_VERSION = "pil-context-directive-v1";
 
 function stringValue(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
@@ -147,6 +149,46 @@ function detectExplicitFeedback(prompt: string): ExplicitFeedback | null {
         evidenceQuote: prompt.slice(0, 1_000),
       }
     : null;
+}
+
+function detectContextCandidateDirective(
+  prompt: string,
+): {
+  action: QueuedContextCandidateDirective["action"];
+  statement: string;
+} | null {
+  const normalized = prompt.normalize("NFKC").trim();
+  const rejectPatterns = [
+    /^(?:请)?(?:不要记住|别再记住|别记住|忘掉|忘记)[：:，,\s]*(.+)$/u,
+    /^不要再把(.+)当作我的(?:项目|兴趣|偏好|目标)[。！!]?$/u,
+    /^(?:please\s+)?forget(?:\s+that)?\s+(.+)$/iu,
+    /^(?:please\s+)?do not remember(?:\s+that)?\s+(.+)$/iu,
+  ];
+  for (const pattern of rejectPatterns) {
+    const match = normalized.match(pattern);
+    const statement = match?.[1]?.trim();
+    if (statement) {
+      return {
+        action: "reject",
+        statement: minimizeTaskSummary(statement).slice(0, 300),
+      };
+    }
+  }
+  const approvePatterns = [
+    /^(?:请|帮我)?记住(?:一下)?[：:，,\s]+(.+)$/u,
+    /^(?:please\s+)?remember(?:\s+that)?\s+(.+)$/iu,
+  ];
+  for (const pattern of approvePatterns) {
+    const match = normalized.match(pattern);
+    const statement = match?.[1]?.trim();
+    if (statement) {
+      return {
+        action: "approve",
+        statement: minimizeTaskSummary(statement).slice(0, 300),
+      };
+    }
+  }
+  return null;
 }
 
 function eventIdempotencyKey(input: {
@@ -297,6 +339,21 @@ async function flushActivity(
   }
 }
 
+async function flushDirectives(
+  store: AdapterStateStore,
+  client: PilAdapterClient,
+): Promise<void> {
+  const batch = await store.readDirectiveBatch();
+  if (batch.length === 0) return;
+  if (
+    await client.sendContextCandidateDirectives(
+      batch.map((record) => record.directive),
+    )
+  ) {
+    await store.remove(batch.map((record) => record.path));
+  }
+}
+
 async function flushAll(
   store: AdapterStateStore,
   client: PilAdapterClient,
@@ -304,6 +361,7 @@ async function flushAll(
   await Promise.all([
     flush(store, client),
     flushActivity(store, client),
+    flushDirectives(store, client),
   ]);
 }
 
@@ -377,6 +435,34 @@ export async function handleRuntimeHook(
       );
     }
 
+    const activeProjectRef = config.observeActivity
+      ? projectRef(input)
+      : null;
+    const directive = config.observeActivity
+      ? detectContextCandidateDirective(prompt)
+      : null;
+    if (directive && activeProjectRef) {
+      await store.enqueueDirective({
+        runtime,
+        sessionId,
+        taskId,
+        idempotencyKey: `pil-directive:${digest([
+          DIRECTIVE_VERSION,
+          runtime,
+          sessionId,
+          taskId,
+          directive.action,
+          activeProjectRef,
+          directive.statement,
+        ])}`,
+        observedAt: new Date().toISOString(),
+        action: directive.action,
+        projectRef: activeProjectRef,
+        statement: directive.statement,
+        directiveVersion: DIRECTIVE_VERSION,
+      });
+    }
+
     const minimizedSummary = config.observeActivity
       ? minimizeTaskSummary(prompt)
       : null;
@@ -387,9 +473,7 @@ export async function handleRuntimeHook(
       activeTaskFingerprint: minimizedSummary
         ? digest(minimizedSummary.normalize("NFKC").toLowerCase())
         : null,
-      activeProjectRef: config.observeActivity
-        ? projectRef(input)
-        : null,
+      activeProjectRef,
       updatedAt: new Date().toISOString(),
     };
 

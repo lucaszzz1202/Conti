@@ -19,6 +19,7 @@ import {
   agentEventRelations,
   agentHookTypes,
   contextStatuses,
+  contextCandidateDirectiveActions,
   contextTypes,
   explicitFeedbackSignals,
   sourceTypes,
@@ -200,6 +201,18 @@ const activityObservationSchema = z.object({
   projectRef: z.string().min(1).max(160).nullable().default(null),
   metadata: z.record(z.string(), z.unknown()).default({}),
   observationVersion: z.string().min(1).max(64),
+});
+
+const contextCandidateDirectiveSchema = z.object({
+  runtime: z.enum(activityRuntimes),
+  sessionId: z.string().min(1).max(200),
+  taskId: z.string().min(1).max(200),
+  idempotencyKey: z.string().min(1).max(200),
+  observedAt: dateSchema,
+  action: z.enum(contextCandidateDirectiveActions),
+  projectRef: z.string().min(1).max(160),
+  statement: z.string().min(1).max(300),
+  directiveVersion: z.string().min(1).max(64),
 });
 
 const resolveAgentContextSchema = z.object({
@@ -978,6 +991,39 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
           input.localDate,
         ),
       };
+    },
+  );
+
+  app.post(
+    "/v1/users/:userId/context-candidate-directives",
+    async (request, reply) => {
+      assertAgentAdapterAuthorized(request);
+      const { userId } = userParamsSchema.parse(request.params);
+      const user = await repository.getUser(userId);
+      if (!user) throw new NotFoundError("User not found");
+      const input = z
+        .object({
+          directives: z
+            .array(contextCandidateDirectiveSchema)
+            .min(1)
+            .max(20),
+        })
+        .parse(request.body);
+      const results = await requireActivityContextService().applyDirectives(
+        user,
+        input.directives.map((directive) => ({
+          ...directive,
+          observedAt: new Date(directive.observedAt),
+        })),
+      );
+      return reply.code(202).send({
+        data: {
+          accepted: results.length,
+          created: results.filter((result) => result.created).length,
+          duplicate: results.filter((result) => !result.created).length,
+          results,
+        },
+      });
     },
   );
 

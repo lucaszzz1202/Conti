@@ -82,6 +82,7 @@ export type UpdateContextItemInput = Partial<
     CreateContextItemInput,
     | "value"
     | "summary"
+    | "sourceType"
     | "sourceRef"
     | "confidence"
     | "approvalStatus"
@@ -143,6 +144,7 @@ export type ContextCandidateType = "interest" | "project";
 export type ContextCandidateStatus =
   | "observed"
   | "active"
+  | "approved"
   | "expired"
   | "rejected";
 
@@ -157,6 +159,9 @@ export interface ContextCandidate {
   occurrenceCount: number;
   distinctDayCount: number;
   confidence: number;
+  lifecycleScore: number;
+  supportiveSignalCount: number;
+  contradictorySignalCount: number;
   status: ContextCandidateStatus;
   centroidEmbedding: number[];
   embeddingModel: string;
@@ -164,8 +169,36 @@ export interface ContextCandidate {
   lastObservedAt: Date;
   expiresAt: Date;
   candidateVersion: string;
+  decidedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export const contextCandidateDirectiveActions = [
+  "approve",
+  "reject",
+] as const;
+export type ContextCandidateDirectiveAction =
+  (typeof contextCandidateDirectiveActions)[number];
+
+export interface ContextCandidateDirectiveInput {
+  runtime: ActivityRuntime;
+  sessionId: string;
+  taskId: string;
+  idempotencyKey: string;
+  observedAt: Date;
+  action: ContextCandidateDirectiveAction;
+  projectRef: string;
+  statement: string;
+  directiveVersion: string;
+}
+
+export interface ContextCandidateDirectiveResult {
+  action: ContextCandidateDirectiveAction;
+  created: boolean;
+  candidateId: string;
+  candidateStatus: ContextCandidateStatus;
+  contextItemId: string | null;
 }
 
 export interface ActivityConsolidationResult {
@@ -176,6 +209,10 @@ export interface ActivityConsolidationResult {
   candidatesObserved: number;
   candidatesActivated: number;
   provisionalContextsCreated: number;
+  contextVersionsRefreshed: number;
+  candidatesExpired: number;
+  provisionalContextsExpired: number;
+  feedbackEvidenceApplied: number;
 }
 
 export type SourceConnectionStatus = "active" | "error" | "revoked";

@@ -6,6 +6,7 @@ import { vector } from "@electric-sql/pglite/vector";
 import { describe, expect, it } from "vitest";
 import type { Pool } from "pg";
 import { PostgresPilRepository } from "../src/repositories/postgres-pil-repository.js";
+import { PostgresActivityContextStore } from "../src/repositories/activity-context-store.js";
 
 const migrationsDirectory = fileURLToPath(
   new URL("../migrations", import.meta.url),
@@ -53,6 +54,7 @@ describe("PostgreSQL migration", () => {
       "brief_delivery_items",
       "brief_items",
       "briefs",
+      "context_candidate_signals",
       "context_candidates",
       "context_items",
       "delivery_channels",
@@ -381,6 +383,77 @@ describe("PostgreSQL migration", () => {
       `,
       [userId],
     );
+    const candidateId = "f1111111-1111-4111-8111-111111111111";
+    await database.query(
+      `
+        UPDATE context_items
+        SET source_ref = 'activity-candidate:' || $2
+        WHERE user_id = $1
+          AND id = '22222222-2222-4222-8222-222222222222'
+      `,
+      [userId, candidateId],
+    );
+    await database.query(
+      `
+        INSERT INTO context_candidates (
+          id, user_id, context_item_id, candidate_type,
+          candidate_key, summary, evidence_observation_ids,
+          occurrence_count, distinct_day_count, confidence, status,
+          centroid_embedding, embedding_model, first_observed_at,
+          last_observed_at, expires_at, candidate_version
+        )
+        VALUES (
+          $2,
+          $1,
+          '22222222-2222-4222-8222-222222222222',
+          'project',
+          'project:test',
+          'Test activity candidate',
+          '{}'::UUID[],
+          2,
+          2,
+          0.5,
+          'active',
+          $3::vector,
+          'test-embedding',
+          CURRENT_TIMESTAMP - INTERVAL '2 days',
+          CURRENT_TIMESTAMP,
+          CURRENT_TIMESTAMP + INTERVAL '14 days',
+          'activity-context-v1'
+        )
+      `,
+      [
+        userId,
+        candidateId,
+        `[${Array.from({ length: 1_024 }, () => 0).join(",")}]`,
+      ],
+    );
+    const activityStore = new PostgresActivityContextStore(
+      database as unknown as Pool,
+    );
+    expect(await activityStore.ingestFeedbackEvidence(userId)).toBe(1);
+    expect(await activityStore.ingestFeedbackEvidence(userId)).toBe(0);
+    const candidateLifecycle = await database.query<{
+      lifecycle_score: string | number;
+      contradictory_signal_count: number;
+      status: string;
+    }>(
+      `
+        SELECT
+          lifecycle_score,
+          contradictory_signal_count,
+          status
+        FROM context_candidates
+        WHERE user_id = $1 AND id = $2
+      `,
+      [userId, candidateId],
+    );
+    expect(Number(candidateLifecycle.rows[0]?.lifecycle_score)).toBe(-0.04);
+    expect(
+      candidateLifecycle.rows[0]?.contradictory_signal_count,
+    ).toBe(1);
+    expect(candidateLifecycle.rows[0]?.status).toBe("active");
+
     await database.query(
       `
         INSERT INTO ranking_adjustments (

@@ -1,6 +1,7 @@
 import type {
   ActivityObservationInput,
   AgentHookEventInput,
+  ContextCandidateDirectiveInput,
   ExplicitFeedbackSignal,
   ResolvedAgentContextItem,
 } from "../domain/types.js";
@@ -55,6 +56,11 @@ export interface QueuedAgentEvent
 
 export interface QueuedActivityObservation
   extends Omit<ActivityObservationInput, "observedAt"> {
+  observedAt: string;
+}
+
+export interface QueuedContextCandidateDirective
+  extends Omit<ContextCandidateDirectiveInput, "observedAt"> {
   observedAt: string;
 }
 

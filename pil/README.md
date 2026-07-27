@@ -398,8 +398,18 @@ Codex 会要求对新增或变化的项目 Hook 做一次安全审查；在受�
   Embedding，且单轮默认最多 20 条，不调用 Judge。
 - 单次任务只形成 Candidate。项目需至少 2 次活动；兴趣需至少 3 次、跨至少 2 天，
   才生成 `approvalStatus=provisional` 的短期 Context。
-- Provisional Context 最长 14 天、置信度不超过 0.6，检索权重为已确认 Context 的
-  35%；它不是用户确认的长期记忆。
+- Provisional Context 最长 14 天、活动基础置信度不超过 0.6；弱反馈调整后仍限制在
+  0.65 以内，检索权重为已确认 Context 的 35%。它不是用户确认的长期记忆。
+- 没有新增活动的日常 Consolidation 不会创建新的 Context 版本；新证据只刷新一次
+  版本并从最新活动重新计算 14 天有效期。
+- Candidate 到期后会标记为 `expired`，关联的 Provisional Context 会被撤销并退出
+  检索；后续新活动可以重新形成 Candidate。
+- Brief 的 `useful / irrelevant / correction` 和行动结果只进入有界证据账本，
+  单条反馈不能自动批准、拒绝或删除 Candidate。
+- 用户在当前项目中明确输入 `记住：...` / `不要记住：...`（英文支持
+  `remember that ...` / `forget ...`）时，Adapter 才发送显式决策：
+  `approve` 会生成无到期时间、`sourceType=user` 的正式 Context；
+  `reject` 会撤销现有 Context。指令使用独立磁盘队列和幂等键，不依赖 UI。
 
 ## dev-server 常驻部署
 

@@ -2,6 +2,7 @@ import type {
   AdapterConfig,
   QueuedAgentEvent,
   QueuedActivityObservation,
+  QueuedContextCandidateDirective,
   ResolveResponse,
   SupportedRuntime,
 } from "./types.js";
@@ -96,6 +97,28 @@ export class PilAdapterClient {
           method: "POST",
           headers: this.headers("pil-runtime-adapter"),
           body: JSON.stringify({ observations }),
+        },
+        this.config.eventTimeoutMs,
+      );
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async sendContextCandidateDirectives(
+    directives: QueuedContextCandidateDirective[],
+  ): Promise<boolean> {
+    if (directives.length === 0) return true;
+    try {
+      const response = await fetchWithTimeout(
+        `${this.config.baseUrl}/v1/users/${encodeURIComponent(
+          this.config.userId,
+        )}/context-candidate-directives`,
+        {
+          method: "POST",
+          headers: this.headers("pil-runtime-adapter"),
+          body: JSON.stringify({ directives }),
         },
         this.config.eventTimeoutMs,
       );

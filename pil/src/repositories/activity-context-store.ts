@@ -9,6 +9,12 @@ import type {
   ContextCandidateType,
 } from "../domain/types.js";
 
+export interface ExpiredContextCandidate {
+  candidateId: string;
+  contextItemId: string | null;
+  expiresAt: Date;
+}
+
 export interface ContextCandidateUpsertInput {
   candidateType: ContextCandidateType;
   candidateKey: string;
@@ -71,6 +77,44 @@ export interface ActivityContextStore {
     candidateId: string,
     contextItemId: string,
   ): Promise<void>;
+  findCandidateByKey(
+    userId: string,
+    candidateKey: string,
+  ): Promise<ContextCandidate | null>;
+  updateCandidateDecision(
+    userId: string,
+    candidateId: string,
+    input: {
+      status: "approved" | "rejected";
+      summary?: string;
+      confidence?: number;
+      decidedAt: Date;
+    },
+  ): Promise<ContextCandidate>;
+  recordCandidateSignal(
+    userId: string,
+    input: {
+      candidateId: string;
+      signalType:
+        | "explicit_approve"
+        | "explicit_reject"
+        | "expired";
+      polarity: "decisive" | "neutral";
+      weight: number;
+      sourceType: "user_directive" | "system";
+      idempotencyKey: string;
+      evidence: Record<string, unknown>;
+    },
+  ): Promise<boolean>;
+  removeCandidateSignal(
+    userId: string,
+    idempotencyKey: string,
+  ): Promise<void>;
+  expireCandidates(
+    userId: string,
+    now: Date,
+  ): Promise<ExpiredContextCandidate[]>;
+  ingestFeedbackEvidence(userId: string): Promise<number>;
 }
 
 interface ActivityObservationRow {
@@ -104,6 +148,9 @@ interface ContextCandidateRow {
   occurrence_count: number;
   distinct_day_count: number;
   confidence: string | number;
+  lifecycle_score: string | number;
+  supportive_signal_count: number;
+  contradictory_signal_count: number;
   status: ContextCandidate["status"];
   centroid_embedding: string | number[];
   embedding_model: string;
@@ -111,6 +158,7 @@ interface ContextCandidateRow {
   last_observed_at: Date;
   expires_at: Date;
   candidate_version: string;
+  decided_at: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -164,6 +212,9 @@ function mapCandidate(row: ContextCandidateRow): ContextCandidate {
     occurrenceCount: row.occurrence_count,
     distinctDayCount: row.distinct_day_count,
     confidence: Number(row.confidence),
+    lifecycleScore: Number(row.lifecycle_score),
+    supportiveSignalCount: row.supportive_signal_count,
+    contradictorySignalCount: row.contradictory_signal_count,
     status: row.status,
     centroidEmbedding: vectorValues(row.centroid_embedding) ?? [],
     embeddingModel: row.embedding_model,
@@ -171,6 +222,7 @@ function mapCandidate(row: ContextCandidateRow): ContextCandidate {
     lastObservedAt: row.last_observed_at,
     expiresAt: row.expires_at,
     candidateVersion: row.candidate_version,
+    decidedAt: row.decided_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -365,14 +417,22 @@ export class PostgresActivityContextStore implements ActivityContextStore {
           $11::vector, $12, $13, $14, $15, $16
         )
         ON CONFLICT (user_id, candidate_key) DO UPDATE
-        SET summary = EXCLUDED.summary,
+        SET summary = CASE
+              WHEN context_candidates.status IN ('approved', 'rejected')
+                THEN context_candidates.summary
+              ELSE EXCLUDED.summary
+            END,
             evidence_observation_ids = EXCLUDED.evidence_observation_ids,
             occurrence_count = EXCLUDED.occurrence_count,
             distinct_day_count = EXCLUDED.distinct_day_count,
-            confidence = EXCLUDED.confidence,
+            confidence = CASE
+              WHEN context_candidates.status IN ('approved', 'rejected')
+                THEN context_candidates.confidence
+              ELSE EXCLUDED.confidence
+            END,
             status = CASE
-              WHEN context_candidates.status = 'rejected'
-                THEN 'rejected'
+              WHEN context_candidates.status IN ('approved', 'rejected')
+                THEN context_candidates.status
               ELSE EXCLUDED.status
             END,
             centroid_embedding = EXCLUDED.centroid_embedding,
@@ -420,5 +480,247 @@ export class PostgresActivityContextStore implements ActivityContextStore {
       `,
       [userId, candidateId, contextItemId],
     );
+  }
+
+  async findCandidateByKey(
+    userId: string,
+    candidateKey: string,
+  ): Promise<ContextCandidate | null> {
+    const result = await this.pool.query<ContextCandidateRow>(
+      `
+        SELECT *
+        FROM context_candidates
+        WHERE user_id = $1 AND candidate_key = $2
+      `,
+      [userId, candidateKey],
+    );
+    return result.rows[0] ? mapCandidate(result.rows[0]) : null;
+  }
+
+  async updateCandidateDecision(
+    userId: string,
+    candidateId: string,
+    input: {
+      status: "approved" | "rejected";
+      summary?: string;
+      confidence?: number;
+      decidedAt: Date;
+    },
+  ): Promise<ContextCandidate> {
+    const result = await this.pool.query<ContextCandidateRow>(
+      `
+        UPDATE context_candidates
+        SET status = $3,
+            summary = COALESCE($4, summary),
+            confidence = COALESCE($5, confidence),
+            decided_at = $6,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = $1 AND id = $2
+        RETURNING *
+      `,
+      [
+        userId,
+        candidateId,
+        input.status,
+        input.summary ?? null,
+        input.confidence ?? null,
+        input.decidedAt,
+      ],
+    );
+    if (!result.rows[0]) throw new Error("Context candidate not found");
+    return mapCandidate(result.rows[0]);
+  }
+
+  async recordCandidateSignal(
+    userId: string,
+    input: {
+      candidateId: string;
+      signalType:
+        | "explicit_approve"
+        | "explicit_reject"
+        | "expired";
+      polarity: "decisive" | "neutral";
+      weight: number;
+      sourceType: "user_directive" | "system";
+      idempotencyKey: string;
+      evidence: Record<string, unknown>;
+    },
+  ): Promise<boolean> {
+    const result = await this.pool.query(
+      `
+        INSERT INTO context_candidate_signals (
+          id, user_id, candidate_id, signal_type, polarity,
+          weight, source_type, idempotency_key, evidence_json
+        )
+        VALUES (
+          $1, $2, $3, $4, $5,
+          $6, $7, $8, $9::JSONB
+        )
+        ON CONFLICT (user_id, idempotency_key) DO NOTHING
+      `,
+      [
+        randomUUID(),
+        userId,
+        input.candidateId,
+        input.signalType,
+        input.polarity,
+        input.weight,
+        input.sourceType,
+        input.idempotencyKey,
+        JSON.stringify(input.evidence),
+      ],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async removeCandidateSignal(
+    userId: string,
+    idempotencyKey: string,
+  ): Promise<void> {
+    await this.pool.query(
+      `
+        DELETE FROM context_candidate_signals
+        WHERE user_id = $1 AND idempotency_key = $2
+      `,
+      [userId, idempotencyKey],
+    );
+  }
+
+  async expireCandidates(
+    userId: string,
+    now: Date,
+  ): Promise<ExpiredContextCandidate[]> {
+    const result = await this.pool.query<{
+      id: string;
+      context_item_id: string | null;
+      expires_at: Date;
+    }>(
+      `
+        UPDATE context_candidates
+        SET status = 'expired',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = $1
+          AND status IN ('observed', 'active')
+          AND expires_at <= $2
+        RETURNING id, context_item_id, expires_at
+      `,
+      [userId, now],
+    );
+    return result.rows.map((row) => ({
+      candidateId: row.id,
+      contextItemId: row.context_item_id,
+      expiresAt: row.expires_at,
+    }));
+  }
+
+  async ingestFeedbackEvidence(userId: string): Promise<number> {
+    const result = await this.pool.query<{ applied: string }>(
+      `
+        WITH mapped AS (
+          SELECT
+            cc.id AS candidate_id,
+            fs.id AS feedback_signal_id,
+            CASE fs.signal_type
+              WHEN 'useful' THEN 'brief_useful'
+              WHEN 'irrelevant' THEN 'brief_irrelevant'
+              WHEN 'correction' THEN 'brief_correction'
+              WHEN 'action_completed' THEN 'action_completed'
+              WHEN 'action_failed' THEN 'action_failed'
+            END AS candidate_signal_type,
+            CASE
+              WHEN fs.signal_type IN ('useful', 'action_completed')
+                THEN 'supportive'
+              ELSE 'contradictory'
+            END AS polarity,
+            CASE fs.signal_type
+              WHEN 'useful' THEN 0.05
+              WHEN 'irrelevant' THEN -0.04
+              WHEN 'correction' THEN -0.06
+              WHEN 'action_completed' THEN 0.06
+              WHEN 'action_failed' THEN -0.02
+            END AS weight
+          FROM feedback_signals fs
+          JOIN brief_items bi
+            ON bi.user_id = fs.user_id
+           AND bi.id = fs.brief_item_id
+          JOIN LATERAL unnest(bi.related_context_ids)
+            AS related(context_item_id) ON TRUE
+          JOIN context_items ci
+            ON ci.user_id = fs.user_id
+           AND ci.id = related.context_item_id
+          JOIN context_candidates cc
+            ON cc.user_id = fs.user_id
+           AND ci.source_ref = 'activity-candidate:' || cc.id::TEXT
+          WHERE fs.user_id = $1
+            AND cc.status IN ('observed', 'active')
+            AND fs.signal_type IN (
+              'useful',
+              'irrelevant',
+              'correction',
+              'action_completed',
+              'action_failed'
+            )
+        ),
+        inserted AS (
+          INSERT INTO context_candidate_signals (
+            id, user_id, candidate_id, signal_type, polarity,
+            weight, source_type, source_id, idempotency_key,
+            evidence_json
+          )
+          SELECT
+            gen_random_uuid(),
+            $1,
+            mapped.candidate_id,
+            mapped.candidate_signal_type,
+            mapped.polarity,
+            mapped.weight,
+            'feedback_signal',
+            mapped.feedback_signal_id,
+            'feedback:' || mapped.feedback_signal_id::TEXT
+              || ':' || mapped.candidate_id::TEXT,
+            jsonb_build_object(
+              'feedbackSignalId',
+              mapped.feedback_signal_id
+            )
+          FROM mapped
+          ON CONFLICT (user_id, idempotency_key) DO NOTHING
+          RETURNING candidate_id, polarity, weight
+        ),
+        aggregated AS (
+          SELECT
+            candidate_id,
+            SUM(weight) AS total_weight,
+            COUNT(*) FILTER (
+              WHERE polarity = 'supportive'
+            )::INTEGER AS supportive_count,
+            COUNT(*) FILTER (
+              WHERE polarity = 'contradictory'
+            )::INTEGER AS contradictory_count
+          FROM inserted
+          GROUP BY candidate_id
+        ),
+        updated AS (
+          UPDATE context_candidates cc
+          SET lifecycle_score = GREATEST(
+                -0.2,
+                LEAST(0.15, cc.lifecycle_score + aggregated.total_weight)
+              ),
+              supportive_signal_count =
+                cc.supportive_signal_count + aggregated.supportive_count,
+              contradictory_signal_count =
+                cc.contradictory_signal_count
+                + aggregated.contradictory_count,
+              updated_at = CURRENT_TIMESTAMP
+          FROM aggregated
+          WHERE cc.user_id = $1
+            AND cc.id = aggregated.candidate_id
+          RETURNING cc.id
+        )
+        SELECT COUNT(*)::TEXT AS applied
+        FROM inserted
+      `,
+      [userId],
+    );
+    return Number(result.rows[0]?.applied ?? 0);
   }
 }

@@ -4,7 +4,10 @@ import type {
   ActivityObservation,
   ActivityObservationInput,
   ContextCandidate,
+  ContextCandidateDirectiveInput,
+  ContextCandidateDirectiveResult,
   ContextCandidateType,
+  ContextItem,
   User,
 } from "../domain/types.js";
 import type {
@@ -17,6 +20,7 @@ import type { EmbeddingProvider } from "./ai-gateway.js";
 const CANDIDATE_VERSION = "activity-context-v1";
 const RETENTION_DAYS = 14;
 const INTEREST_SIMILARITY_THRESHOLD = 0.84;
+const DIRECTIVE_VERSION = "explicit-context-directive-v1";
 
 interface ObservationCluster {
   type: ContextCandidateType;
@@ -35,6 +39,12 @@ export interface ActivityContextServiceOptions {
 
 function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function projectCandidateKey(projectRef: string): string {
+  return `project:${digest(
+    projectRef.normalize("NFKC").toLowerCase(),
+  ).slice(0, 24)}`;
 }
 
 function cosine(left: number[], right: number[]): number {
@@ -88,7 +98,7 @@ function buildProjectClusters(
   }
   return [...grouped.entries()].map(([projectRef, records]) => ({
     type: "project",
-    key: `project:${digest(projectRef).slice(0, 24)}`,
+    key: projectCandidateKey(projectRef),
     observations: records,
     centroid: mean(records.flatMap((record) =>
       record.embedding ? [record.embedding] : []
@@ -200,6 +210,34 @@ function contextValue(candidate: ContextCandidate): Record<string, unknown> {
   };
 }
 
+function effectiveConfidence(candidate: ContextCandidate): number {
+  return Math.max(
+    0.1,
+    Math.min(0.65, candidate.confidence + candidate.lifecycleScore),
+  );
+}
+
+function contextNeedsRefresh(
+  context: ContextItem,
+  candidate: ContextCandidate,
+  confidence: number,
+): boolean {
+  const value =
+    context.value && typeof context.value === "object"
+      ? context.value as Record<string, unknown>
+      : {};
+  return (
+    context.approvalStatus !== "provisional" ||
+    context.summary !== candidate.summary ||
+    Math.abs(context.confidence - confidence) > 0.0001 ||
+    context.effectiveFrom.getTime() !==
+      candidate.lastObservedAt.getTime() ||
+    context.effectiveTo?.getTime() !== candidate.expiresAt.getTime() ||
+    value.occurrenceCount !== candidate.occurrenceCount ||
+    value.distinctDayCount !== candidate.distinctDayCount
+  );
+}
+
 export class ActivityContextService {
   private readonly maxEmbeddingsPerRun: number;
   private readonly maxObservationsConsidered: number;
@@ -215,6 +253,177 @@ export class ActivityContextService {
     observations: ActivityObservationInput[],
   ): Promise<{ accepted: number; created: number; duplicate: number }> {
     return this.options.store.recordObservations(userId, observations);
+  }
+
+  async applyDirectives(
+    user: User,
+    directives: ContextCandidateDirectiveInput[],
+  ): Promise<ContextCandidateDirectiveResult[]> {
+    const results: ContextCandidateDirectiveResult[] = [];
+    for (const directive of directives) {
+      const candidateKey = projectCandidateKey(directive.projectRef);
+      let candidate = await this.options.store.findCandidateByKey(
+        user.id,
+        candidateKey,
+      );
+      if (!candidate) {
+        const [embedding] = await this.options.embeddingProvider.embed([
+          directive.statement,
+        ]);
+        if (!embedding) throw new Error("Directive embedding was not returned");
+        candidate = await this.options.store.upsertCandidate(user.id, {
+          candidateType: "project",
+          candidateKey,
+          summary: directive.statement,
+          evidenceObservationIds: [],
+          occurrenceCount: 1,
+          distinctDayCount: 1,
+          confidence: 0.45,
+          status: "observed",
+          centroidEmbedding: embedding,
+          embeddingModel: this.options.embeddingProvider.model,
+          firstObservedAt: directive.observedAt,
+          lastObservedAt: directive.observedAt,
+          expiresAt: new Date(
+            directive.observedAt.getTime() +
+              RETENTION_DAYS * 24 * 60 * 60_000,
+          ),
+          candidateVersion: DIRECTIVE_VERSION,
+        });
+      }
+
+      const signalType =
+        directive.action === "approve"
+          ? "explicit_approve"
+          : "explicit_reject";
+      const signalCreated =
+        await this.options.store.recordCandidateSignal(user.id, {
+          candidateId: candidate.id,
+          signalType,
+          polarity: "decisive",
+          weight: directive.action === "approve" ? 1 : -1,
+          sourceType: "user_directive",
+          idempotencyKey: directive.idempotencyKey,
+          evidence: {
+            runtime: directive.runtime,
+            sessionId: directive.sessionId,
+            taskId: directive.taskId,
+            statement: directive.statement,
+            directiveVersion: directive.directiveVersion,
+          },
+        });
+      if (!signalCreated) {
+        const current = await this.options.store.findCandidateByKey(
+          user.id,
+          candidateKey,
+        );
+        results.push({
+          action: directive.action,
+          created: false,
+          candidateId: current?.id ?? candidate.id,
+          candidateStatus: current?.status ?? candidate.status,
+          contextItemId: current?.contextItemId ?? candidate.contextItemId,
+        });
+        continue;
+      }
+
+      try {
+        const contexts = await this.options.repository.listContextItems(
+          user.id,
+          {},
+        );
+        const currentContext = candidate.contextItemId
+          ? contexts.find((context) => context.id === candidate!.contextItemId)
+          : undefined;
+        if (directive.action === "reject") {
+          if (
+            currentContext &&
+            ["active", "pending"].includes(currentContext.status)
+          ) {
+            await this.options.repository.revokeContextItem(
+              user.id,
+              currentContext.id,
+              { type: "user", id: `pil-${directive.runtime}-adapter` },
+            );
+          }
+          candidate = await this.options.store.updateCandidateDecision(
+            user.id,
+            candidate.id,
+            {
+              status: "rejected",
+              decidedAt: directive.observedAt,
+            },
+          );
+        } else {
+          candidate = await this.options.store.updateCandidateDecision(
+            user.id,
+            candidate.id,
+            {
+              status: "approved",
+              summary: directive.statement,
+              confidence: 1,
+              decidedAt: directive.observedAt,
+            },
+          );
+          const contextInput = {
+            value: {
+              ...contextValue(candidate),
+              provisional: false,
+              explicitUserDirective: true,
+              statement: directive.statement,
+            },
+            summary: directive.statement,
+            sourceType: "user" as const,
+            sourceRef: `activity-candidate:${candidate.id}`,
+            confidence: 1,
+            approvalStatus: "approved" as const,
+            effectiveFrom: directive.observedAt,
+            effectiveTo: null,
+          };
+          const context =
+            currentContext &&
+            ["active", "pending"].includes(currentContext.status)
+              ? await this.options.repository.supersedeContextItem(
+                  user.id,
+                  currentContext.id,
+                  contextInput,
+                  { type: "user", id: `pil-${directive.runtime}-adapter` },
+                )
+              : await this.options.repository.createContextItem(
+                  user.id,
+                  {
+                    contextType: "project",
+                    key: candidate.candidateKey,
+                    ...contextInput,
+                  },
+                  { type: "user", id: `pil-${directive.runtime}-adapter` },
+                );
+          await this.options.store.linkCandidateContext(
+            user.id,
+            candidate.id,
+            context.id,
+          );
+          candidate = {
+            ...candidate,
+            contextItemId: context.id,
+          };
+        }
+        results.push({
+          action: directive.action,
+          created: true,
+          candidateId: candidate.id,
+          candidateStatus: candidate.status,
+          contextItemId: candidate.contextItemId,
+        });
+      } catch (error) {
+        await this.options.store.removeCandidateSignal(
+          user.id,
+          directive.idempotencyKey,
+        );
+        throw error;
+      }
+    }
+    return results;
   }
 
   async consolidate(
@@ -234,10 +443,54 @@ export class ActivityContextService {
       candidatesObserved: 0,
       candidatesActivated: 0,
       provisionalContextsCreated: 0,
+      contextVersionsRefreshed: 0,
+      candidatesExpired: 0,
+      provisionalContextsExpired: 0,
+      feedbackEvidenceApplied: 0,
     };
     if (!created) return empty;
 
     try {
+      const contextsBefore =
+        await this.options.repository.listContextItems(user.id, {});
+      const contextById = new Map(
+        contextsBefore.map((context) => [context.id, context]),
+      );
+      const expired = await this.options.store.expireCandidates(
+        user.id,
+        now,
+      );
+      let provisionalContextsExpired = 0;
+      for (const candidate of expired) {
+        const context = candidate.contextItemId
+          ? contextById.get(candidate.contextItemId)
+          : undefined;
+        if (
+          context?.approvalStatus === "provisional" &&
+          ["active", "pending"].includes(context.status)
+        ) {
+          await this.options.repository.revokeContextItem(
+            user.id,
+            context.id,
+            { type: "system", id: "activity-consolidation" },
+          );
+          provisionalContextsExpired += 1;
+        }
+        await this.options.store.recordCandidateSignal(user.id, {
+          candidateId: candidate.candidateId,
+          signalType: "expired",
+          polarity: "neutral",
+          weight: 0,
+          sourceType: "system",
+          idempotencyKey:
+            `expired:${candidate.candidateId}:` +
+            candidate.expiresAt.toISOString(),
+          evidence: { expiresAt: candidate.expiresAt.toISOString() },
+        });
+      }
+      const feedbackEvidenceApplied =
+        await this.options.store.ingestFeedbackEvidence(user.id);
+
       const pending = await this.options.store.listPendingObservations(
         user.id,
         this.maxEmbeddingsPerRun,
@@ -268,6 +521,7 @@ export class ActivityContextService {
       ];
       let candidatesActivated = 0;
       let provisionalContextsCreated = 0;
+      let contextVersionsRefreshed = 0;
       for (const cluster of clusters) {
         const candidate = await this.options.store.upsertCandidate(
           user.id,
@@ -275,23 +529,36 @@ export class ActivityContextService {
         );
         if (candidate.status !== "active") continue;
         candidatesActivated += 1;
+        const confidence = effectiveConfidence(candidate);
         const contextInput = {
           value: contextValue(candidate),
           summary: candidate.summary,
           sourceRef: `activity-candidate:${candidate.id}`,
-          confidence: candidate.confidence,
+          confidence,
           approvalStatus: "provisional" as const,
-          effectiveFrom: candidate.firstObservedAt,
+          effectiveFrom: candidate.lastObservedAt,
           effectiveTo: candidate.expiresAt,
         };
-        const context = candidate.contextItemId
-          ? await this.options.repository.supersedeContextItem(
+        const currentContext = candidate.contextItemId
+          ? contextById.get(candidate.contextItemId)
+          : undefined;
+        if (
+          currentContext &&
+          ["active", "pending"].includes(currentContext.status) &&
+          !contextNeedsRefresh(currentContext, candidate, confidence)
+        ) {
+          continue;
+        }
+        const context =
+          currentContext &&
+          ["active", "pending"].includes(currentContext.status)
+            ? await this.options.repository.supersedeContextItem(
               user.id,
-              candidate.contextItemId,
+              currentContext.id,
               contextInput,
               { type: "system", id: "activity-consolidation" },
             )
-          : await this.options.repository.createContextItem(
+            : await this.options.repository.createContextItem(
               user.id,
               {
                 contextType: candidate.candidateType,
@@ -301,12 +568,16 @@ export class ActivityContextService {
               },
               { type: "system", id: "activity-consolidation" },
             );
+        if (currentContext) {
+          contextVersionsRefreshed += 1;
+        } else {
+          provisionalContextsCreated += 1;
+        }
         await this.options.store.linkCandidateContext(
           user.id,
           candidate.id,
           context.id,
         );
-        provisionalContextsCreated += 1;
       }
 
       const result: ActivityConsolidationResult = {
@@ -317,6 +588,10 @@ export class ActivityContextService {
         candidatesObserved: clusters.length,
         candidatesActivated,
         provisionalContextsCreated,
+        contextVersionsRefreshed,
+        candidatesExpired: expired.length,
+        provisionalContextsExpired,
+        feedbackEvidenceApplied,
       };
       await this.options.store.completeConsolidation(
         user.id,

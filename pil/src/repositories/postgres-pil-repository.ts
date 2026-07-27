@@ -740,7 +740,7 @@ export class PostgresPilRepository implements PilRepository {
             input.value === undefined ? current.value : input.value,
           ),
           input.summary ?? current.summary,
-          current.sourceType,
+          input.sourceType ?? current.sourceType,
           input.sourceRef === undefined ? current.sourceRef : input.sourceRef,
           input.confidence ?? current.confidence,
           approvalStatus,

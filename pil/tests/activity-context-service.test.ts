@@ -17,6 +17,7 @@ class MemoryActivityStore implements ActivityContextStore {
   observations: ActivityObservation[] = [];
   candidates: ContextCandidate[] = [];
   runs = new Set<string>();
+  signals = new Set<string>();
 
   async recordObservations(
     userId: string,
@@ -121,7 +122,17 @@ class MemoryActivityStore implements ActivityContextStore {
     );
     const now = new Date();
     if (existing) {
-      Object.assign(existing, input, { updatedAt: now });
+      const decided = ["approved", "rejected"].includes(existing.status);
+      Object.assign(existing, input, {
+        ...(decided
+          ? {
+              status: existing.status,
+              summary: existing.summary,
+              confidence: existing.confidence,
+            }
+          : {}),
+        updatedAt: now,
+      });
       return structuredClone(existing);
     }
     const candidate: ContextCandidate = {
@@ -129,6 +140,10 @@ class MemoryActivityStore implements ActivityContextStore {
       id: randomUUID(),
       userId,
       contextItemId: null,
+      lifecycleScore: 0,
+      supportiveSignalCount: 0,
+      contradictorySignalCount: 0,
+      decidedAt: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -145,6 +160,77 @@ class MemoryActivityStore implements ActivityContextStore {
       (record) => record.userId === userId && record.id === candidateId,
     );
     if (candidate) candidate.contextItemId = contextItemId;
+  }
+
+  async findCandidateByKey(userId: string, candidateKey: string) {
+    return structuredClone(
+      this.candidates.find(
+        (candidate) =>
+          candidate.userId === userId &&
+          candidate.candidateKey === candidateKey,
+      ) ?? null,
+    );
+  }
+
+  async updateCandidateDecision(
+    userId: string,
+    candidateId: string,
+    input: {
+      status: "approved" | "rejected";
+      summary?: string;
+      confidence?: number;
+      decidedAt: Date;
+    },
+  ) {
+    const candidate = this.candidates.find(
+      (record) => record.userId === userId && record.id === candidateId,
+    );
+    if (!candidate) throw new Error("Context candidate not found");
+    candidate.status = input.status;
+    candidate.summary = input.summary ?? candidate.summary;
+    candidate.confidence = input.confidence ?? candidate.confidence;
+    candidate.decidedAt = input.decidedAt;
+    return structuredClone(candidate);
+  }
+
+  async recordCandidateSignal(
+    _userId: string,
+    input: { idempotencyKey: string },
+  ) {
+    if (this.signals.has(input.idempotencyKey)) return false;
+    this.signals.add(input.idempotencyKey);
+    return true;
+  }
+
+  async removeCandidateSignal(
+    _userId: string,
+    idempotencyKey: string,
+  ) {
+    this.signals.delete(idempotencyKey);
+  }
+
+  async expireCandidates(userId: string, now: Date) {
+    return this.candidates.flatMap((candidate) => {
+      if (
+        candidate.userId !== userId ||
+        !["observed", "active"].includes(candidate.status) ||
+        candidate.expiresAt > now
+      ) {
+        return [];
+      }
+      candidate.status = "expired";
+      return [
+        {
+          candidateId: candidate.id,
+          contextItemId: candidate.contextItemId,
+          expiresAt: candidate.expiresAt,
+        },
+      ];
+    });
+  }
+
+  async ingestFeedbackEvidence() {
+    return 0;
   }
 }
 
@@ -314,5 +400,182 @@ describe("ActivityContextService", () => {
     );
     expect(first.created).toBe(true);
     expect(second.created).toBe(false);
+  });
+
+  it("does not create a new Context version when evidence is unchanged", async () => {
+    const { repository, user, service } = await setup();
+    await service.record(user.id, [
+      observation({
+        key: "one",
+        at: "2026-07-23T03:00:00Z",
+        projectRef: "Conti",
+      }),
+      observation({
+        key: "two",
+        at: "2026-07-24T03:00:00Z",
+        projectRef: "Conti",
+      }),
+    ]);
+    await service.consolidate(
+      user,
+      "2026-07-24",
+      new Date("2026-07-24T10:00:00Z"),
+    );
+
+    const result = await service.consolidate(
+      user,
+      "2026-07-25",
+      new Date("2026-07-25T10:00:00Z"),
+    );
+    const contexts = await repository.listContextItems(user.id, {});
+
+    expect(result.provisionalContextsCreated).toBe(0);
+    expect(result.contextVersionsRefreshed).toBe(0);
+    expect(contexts).toHaveLength(1);
+  });
+
+  it("refreshes one Context version when new repeated evidence arrives", async () => {
+    const { repository, user, service } = await setup();
+    await service.record(user.id, [
+      observation({
+        key: "one",
+        at: "2026-07-23T03:00:00Z",
+        projectRef: "Conti",
+      }),
+      observation({
+        key: "two",
+        at: "2026-07-24T03:00:00Z",
+        projectRef: "Conti",
+      }),
+    ]);
+    await service.consolidate(
+      user,
+      "2026-07-24",
+      new Date("2026-07-24T10:00:00Z"),
+    );
+    await service.record(user.id, [
+      observation({
+        key: "three",
+        at: "2026-07-25T03:00:00Z",
+        projectRef: "Conti",
+      }),
+    ]);
+
+    const result = await service.consolidate(
+      user,
+      "2026-07-25",
+      new Date("2026-07-25T10:00:00Z"),
+    );
+    const contexts = await repository.listContextItems(user.id, {});
+
+    expect(result.contextVersionsRefreshed).toBe(1);
+    expect(contexts).toHaveLength(2);
+    expect(contexts.filter((context) => context.status === "active"))
+      .toHaveLength(1);
+  });
+
+  it("expires stale Candidates and revokes their provisional Context", async () => {
+    const { repository, user, service } = await setup();
+    await service.record(user.id, [
+      observation({
+        key: "one",
+        at: "2026-07-01T03:00:00Z",
+        projectRef: "Conti",
+      }),
+      observation({
+        key: "two",
+        at: "2026-07-02T03:00:00Z",
+        projectRef: "Conti",
+      }),
+    ]);
+    await service.consolidate(
+      user,
+      "2026-07-02",
+      new Date("2026-07-02T10:00:00Z"),
+    );
+
+    const result = await service.consolidate(
+      user,
+      "2026-07-17",
+      new Date("2026-07-17T10:00:00Z"),
+    );
+    const contexts = await repository.listContextItems(user.id, {});
+
+    expect(result.candidatesExpired).toBe(1);
+    expect(result.provisionalContextsExpired).toBe(1);
+    expect(contexts.at(-1)?.status).toBe("revoked");
+  });
+
+  it("promotes and rejects a project only through explicit idempotent directives", async () => {
+    const { repository, user, store, service } = await setup();
+    await service.record(user.id, [
+      observation({
+        key: "one",
+        at: "2026-07-23T03:00:00Z",
+        projectRef: "Conti",
+      }),
+      observation({
+        key: "two",
+        at: "2026-07-24T03:00:00Z",
+        projectRef: "Conti",
+      }),
+    ]);
+    await service.consolidate(
+      user,
+      "2026-07-24",
+      new Date("2026-07-24T10:00:00Z"),
+    );
+    const directive = {
+      runtime: "codex" as const,
+      sessionId: "session-directive",
+      taskId: "task-directive",
+      idempotencyKey: "directive-approve",
+      observedAt: new Date("2026-07-25T03:00:00Z"),
+      action: "approve" as const,
+      projectRef: "Conti",
+      statement: "Conti 是我当前需要持续推进的项目",
+      directiveVersion: "test-v1",
+    };
+
+    const approved = await service.applyDirectives(user, [directive]);
+    const duplicate = await service.applyDirectives(user, [directive]);
+    let active = await repository.listContextItems(user.id, {
+      status: "active",
+    });
+
+    expect(approved[0]).toMatchObject({
+      created: true,
+      candidateStatus: "approved",
+    });
+    expect(duplicate[0]).toMatchObject({
+      created: false,
+      candidateStatus: "approved",
+    });
+    expect(active).toHaveLength(1);
+    expect(active[0]).toMatchObject({
+      approvalStatus: "approved",
+      sourceType: "user",
+      confidence: 1,
+      effectiveTo: null,
+    });
+
+    const rejected = await service.applyDirectives(user, [
+      {
+        ...directive,
+        action: "reject",
+        idempotencyKey: "directive-reject",
+        statement: "Conti 已经不再是我的项目",
+      },
+    ]);
+    active = await repository.listContextItems(user.id, {
+      status: "active",
+    });
+
+    expect(rejected[0]).toMatchObject({
+      created: true,
+      candidateStatus: "rejected",
+    });
+    expect(active).toHaveLength(0);
+    expect(store.candidates[0]?.status).toBe("rejected");
   });
 });

@@ -232,6 +232,7 @@ export class InMemoryPilRepository implements PilRepository {
       id: randomUUID(),
       value: input.value === undefined ? clone(current.value) : clone(input.value),
       summary: input.summary ?? current.summary,
+      sourceType: input.sourceType ?? current.sourceType,
       sourceRef:
         input.sourceRef === undefined ? current.sourceRef : input.sourceRef,
       confidence: input.confidence ?? current.confidence,

@@ -248,6 +248,84 @@ it("observes a minimized task without enabling context injection", async () => {
   expect(requests[0]?.url).not.toContain("/agent-context/resolve");
 });
 
+it("sends explicit remember and forget directives without context injection", async () => {
+  const requests: Array<{
+    url: string;
+    body: Record<string, unknown>;
+  }> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      requests.push({
+        url: String(input),
+        body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+      });
+      return new Response(
+        JSON.stringify({
+          data: { accepted: 1, created: 1, duplicate: 0, results: [] },
+        }),
+        { status: 202 },
+      );
+    }),
+  );
+  const adapterConfig = {
+    ...(await config()),
+    autoInject: false,
+    observeActivity: true,
+  };
+
+  await handleRuntimeHook(
+    "codex",
+    {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "session-remember",
+      turn_id: "turn-remember",
+      cwd: "/workspace/Conti",
+      prompt: "记住：Conti 是我需要持续推进的项目",
+    },
+    adapterConfig,
+  );
+  await handleRuntimeHook(
+    "claude-code",
+    {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "session-forget",
+      task_id: "task-forget",
+      cwd: "/workspace/Conti",
+      prompt: "不要记住：Conti 是我的长期项目",
+    },
+    adapterConfig,
+  );
+
+  expect(requests).toHaveLength(2);
+  expect(requests.every((request) =>
+    request.url.includes("/context-candidate-directives")
+  )).toBe(true);
+  expect(requests[0]?.body).toMatchObject({
+    directives: [
+      expect.objectContaining({
+        action: "approve",
+        projectRef: "Conti",
+        statement: "Conti 是我需要持续推进的项目",
+      }),
+    ],
+  });
+  expect(requests[1]?.body).toMatchObject({
+    directives: [
+      expect.objectContaining({
+        action: "reject",
+        projectRef: "Conti",
+        statement: "Conti 是我的长期项目",
+      }),
+    ],
+  });
+  expect(
+    requests.some((request) =>
+      request.url.includes("/agent-context/resolve")
+    ),
+  ).toBe(false);
+});
+
 describe("runtime event mapping", () => {
   it("only treats explicitly trace-linked tool calls as suggested actions", async () => {
     const eventBatches: Array<{ events: Array<Record<string, unknown>> }> = [];

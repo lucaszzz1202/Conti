@@ -79,6 +79,10 @@ function initialStats(limit: number): PipelineStats {
     activityObservationsEmbedded: 0,
     activityCandidatesActivated: 0,
     activityProvisionalContextsCreated: 0,
+    activityContextVersionsRefreshed: 0,
+    activityCandidatesExpired: 0,
+    activityProvisionalContextsExpired: 0,
+    activityFeedbackEvidenceApplied: 0,
     activityConsolidationFailures: 0,
   };
 }
@@ -199,6 +203,14 @@ export class PipelineRunner {
             consolidation.candidatesActivated;
           stats.activityProvisionalContextsCreated =
             consolidation.provisionalContextsCreated;
+          stats.activityContextVersionsRefreshed =
+            consolidation.contextVersionsRefreshed;
+          stats.activityCandidatesExpired =
+            consolidation.candidatesExpired;
+          stats.activityProvisionalContextsExpired =
+            consolidation.provisionalContextsExpired;
+          stats.activityFeedbackEvidenceApplied =
+            consolidation.feedbackEvidenceApplied;
         } catch {
           stats.activityConsolidationFailures += 1;
         }

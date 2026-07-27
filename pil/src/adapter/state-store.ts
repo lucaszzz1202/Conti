@@ -11,6 +11,7 @@ import { join } from "node:path";
 import type {
   QueuedAgentEvent,
   QueuedActivityObservation,
+  QueuedContextCandidateDirective,
   SessionState,
 } from "./types.js";
 
@@ -22,17 +23,23 @@ export class AdapterStateStore {
   private readonly sessionsDirectory: string;
   private readonly queueDirectory: string;
   private readonly activityQueueDirectory: string;
+  private readonly directiveQueueDirectory: string;
 
   constructor(private readonly stateDirectory: string) {
     this.sessionsDirectory = join(stateDirectory, "sessions");
     this.queueDirectory = join(stateDirectory, "queue");
     this.activityQueueDirectory = join(stateDirectory, "activity-queue");
+    this.directiveQueueDirectory = join(stateDirectory, "directive-queue");
   }
 
   async initialize(): Promise<void> {
     await mkdir(this.sessionsDirectory, { recursive: true, mode: 0o700 });
     await mkdir(this.queueDirectory, { recursive: true, mode: 0o700 });
     await mkdir(this.activityQueueDirectory, {
+      recursive: true,
+      mode: 0o700,
+    });
+    await mkdir(this.directiveQueueDirectory, {
       recursive: true,
       mode: 0o700,
     });
@@ -179,6 +186,64 @@ export class AdapterStateStore {
       ): record is {
         path: string;
         observation: QueuedActivityObservation;
+      } => record !== null,
+    );
+  }
+
+  async enqueueDirective(
+    directive: QueuedContextCandidateDirective,
+  ): Promise<void> {
+    const path = join(
+      this.directiveQueueDirectory,
+      `${hash(directive.idempotencyKey)}.json`,
+    );
+    try {
+      await writeFile(path, JSON.stringify(directive), {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "EEXIST"
+      ) {
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async readDirectiveBatch(limit = 100): Promise<
+    Array<{ path: string; directive: QueuedContextCandidateDirective }>
+  > {
+    const names = (await readdir(this.directiveQueueDirectory))
+      .filter((name) => name.endsWith(".json"))
+      .sort()
+      .slice(0, limit);
+    const records = await Promise.all(
+      names.map(async (name) => {
+        const path = join(this.directiveQueueDirectory, name);
+        try {
+          return {
+            path,
+            directive: JSON.parse(
+              await readFile(path, "utf8"),
+            ) as QueuedContextCandidateDirective,
+          };
+        } catch {
+          await unlink(path).catch(() => undefined);
+          return null;
+        }
+      }),
+    );
+    return records.filter(
+      (
+        record,
+      ): record is {
+        path: string;
+        directive: QueuedContextCandidateDirective;
       } => record !== null,
     );
   }

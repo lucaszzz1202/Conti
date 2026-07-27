@@ -24,6 +24,7 @@ Sprint 1 已完成 User Context 核心，Sprint 2 已开始真实信息源接入
 - 用户配置的 Email Brief 渠道、两小时增量 Pipeline 与 Token 预算熔断
 - AgentMail 邮件自然回复反馈、精确 Brief 关联与无模型规则解析
 - Claude Code / Codex 最小化任务观察、每日聚合与 14 天短期 Context Candidate
+- Candidate 续期/衰减、弱反馈证据账本与显式“记住/忘掉”生命周期
 
 后端代码和启动说明位于 [`pil/`](./pil/)。
 

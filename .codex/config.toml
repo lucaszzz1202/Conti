@@ -1,0 +1,7 @@
+[mcp_servers.pil]
+command = "/usr/bin/env"
+args = ["node", "pil/dist/mcp/cli.js", "codex"]
+cwd = ".."
+startup_timeout_sec = 10.0
+tool_timeout_sec = 10.0
+enabled_tools = ["pil_context_search", "pil_context_outcome"]

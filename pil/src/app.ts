@@ -20,6 +20,7 @@ import {
   agentHookTypes,
   contextStatuses,
   contextCandidateDirectiveActions,
+  contextUsageOutcomes,
   contextTypes,
   explicitFeedbackSignals,
   sourceTypes,
@@ -32,6 +33,7 @@ import type { AgentHookService } from "./services/agent-hook-service.js";
 import type { AgentContextService } from "./services/agent-context-service.js";
 import type { BriefDeliveryService } from "./services/brief-delivery-service.js";
 import type { ActivityContextService } from "./services/activity-context-service.js";
+import type { TaskContextService } from "./services/task-context-service.js";
 import {
   type RelevanceService,
 } from "./services/relevance-engine.js";
@@ -224,6 +226,23 @@ const resolveAgentContextSchema = z.object({
   maxItems: z.number().int().min(1).max(3).default(3),
 });
 
+const taskContextSearchSchema = z.object({
+  runtime: z.enum(activityRuntimes),
+  query: z.string().min(1).max(8_000),
+  projectRef: z.string().min(1).max(160).nullable().default(null),
+  maxItems: z.number().int().min(1).max(5).default(3),
+});
+
+const taskContextOutcomeSchema = z.object({
+  runtime: z.enum(activityRuntimes),
+  usageTraceId: uuidSchema,
+  contextItemIds: z.array(uuidSchema).min(1).max(5),
+  outcome: z.enum(contextUsageOutcomes),
+  confidence: z.number().min(0).max(0.7).default(0.5),
+  idempotencyKey: z.string().min(1).max(200),
+  reportedAt: dateSchema,
+});
+
 function getActor(request: FastifyRequest): Actor {
   const actorId = request.headers["x-actor-id"];
   const rawActorType = request.headers["x-actor-type"];
@@ -256,6 +275,7 @@ export interface BuildAppOptions {
   agentContextService?: AgentContextService;
   briefDeliveryService?: BriefDeliveryService;
   activityContextService?: ActivityContextService;
+  taskContextService?: TaskContextService;
   agentAdapterToken?: string;
   logger?: boolean;
 }
@@ -314,6 +334,15 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       );
     }
     return options.activityContextService;
+  };
+
+  const requireTaskContextService = (): TaskContextService => {
+    if (!options.taskContextService) {
+      throw new ServiceUnavailableError(
+        "Task context service is not configured",
+      );
+    }
+    return options.taskContextService;
   };
 
   const assertAgentAdapterAuthorized = (
@@ -922,6 +951,39 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       return {
         data: await requireAgentContextService().resolve(user, input),
       };
+    },
+  );
+
+  app.post(
+    "/v1/users/:userId/context-exposures/search",
+    async (request) => {
+      assertAgentAdapterAuthorized(request);
+      const { userId } = userParamsSchema.parse(request.params);
+      const user = await repository.getUser(userId);
+      if (!user) throw new NotFoundError("User not found");
+      const input = taskContextSearchSchema.parse(request.body);
+      return {
+        data: await requireTaskContextService().search(user, input),
+      };
+    },
+  );
+
+  app.post(
+    "/v1/users/:userId/context-usage-outcomes",
+    async (request, reply) => {
+      assertAgentAdapterAuthorized(request);
+      const { userId } = userParamsSchema.parse(request.params);
+      const user = await repository.getUser(userId);
+      if (!user) throw new NotFoundError("User not found");
+      const input = taskContextOutcomeSchema.parse(request.body);
+      const result = await requireTaskContextService().recordOutcome(
+        user,
+        {
+          ...input,
+          reportedAt: new Date(input.reportedAt),
+        },
+      );
+      return reply.code(result.created ? 202 : 200).send({ data: result });
     },
   );
 

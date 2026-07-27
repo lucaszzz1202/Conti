@@ -3,6 +3,7 @@ import { loadConfig } from "./config.js";
 import { createPool } from "./db/pool.js";
 import { PostgresPilRepository } from "./repositories/postgres-pil-repository.js";
 import { PostgresActivityContextStore } from "./repositories/activity-context-store.js";
+import { PostgresContextUsageStore } from "./repositories/context-usage-store.js";
 import { OpenAiCompatibleGateway } from "./services/ai-gateway.js";
 import { AgentHookService } from "./services/agent-hook-service.js";
 import { AgentContextService } from "./services/agent-context-service.js";
@@ -10,6 +11,7 @@ import { DailyBriefService } from "./services/brief-service.js";
 import { HttpFeedSource } from "./services/feed-source.js";
 import { HybridRelevanceService } from "./services/relevance-engine.js";
 import { ActivityContextService } from "./services/activity-context-service.js";
+import { TaskContextService } from "./services/task-context-service.js";
 import { PostgresDeliveryStore } from "./delivery/delivery-store.js";
 import {
   BriefDeliveryService,
@@ -87,6 +89,13 @@ const agentContextService =
         briefService,
       })
     : undefined;
+const taskContextService = relevanceService
+  ? new TaskContextService({
+      repository,
+      relevanceService,
+      usageStore: new PostgresContextUsageStore(pool),
+    })
+  : undefined;
 const app = buildApp({
   repository,
   feedSource,
@@ -94,6 +103,7 @@ const app = buildApp({
   ...(briefService ? { briefService } : {}),
   ...(agentContextService ? { agentContextService } : {}),
   ...(activityContextService ? { activityContextService } : {}),
+  ...(taskContextService ? { taskContextService } : {}),
   ...(config.AGENT_ADAPTER_TOKEN
     ? { agentAdapterToken: config.AGENT_ADAPTER_TOKEN }
     : {}),

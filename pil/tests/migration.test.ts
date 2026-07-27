@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import type { Pool } from "pg";
 import { PostgresPilRepository } from "../src/repositories/postgres-pil-repository.js";
 import { PostgresActivityContextStore } from "../src/repositories/activity-context-store.js";
+import { PostgresContextUsageStore } from "../src/repositories/context-usage-store.js";
 
 const migrationsDirectory = fileURLToPath(
   new URL("../migrations", import.meta.url),
@@ -56,7 +57,9 @@ describe("PostgreSQL migration", () => {
       "briefs",
       "context_candidate_signals",
       "context_candidates",
+      "context_exposures",
       "context_items",
+      "context_usage_outcomes",
       "delivery_channels",
       "feedback_signals",
       "pipeline_runs",
@@ -453,6 +456,69 @@ describe("PostgreSQL migration", () => {
       candidateLifecycle.rows[0]?.contradictory_signal_count,
     ).toBe(1);
     expect(candidateLifecycle.rows[0]?.status).toBe("active");
+
+    const usageStore = new PostgresContextUsageStore(
+      database as unknown as Pool,
+    );
+    const exposure = await usageStore.recordExposure(userId, {
+      runtime: "codex",
+      queryHash: "a".repeat(64),
+      projectRef: "Conti",
+      contextItemIds: [
+        "22222222-2222-4222-8222-222222222222",
+      ],
+      exposureVersion: "mcp-context-exposure-v1",
+    });
+    const firstUsage = await usageStore.recordOutcome(userId, {
+      exposureId: exposure.id,
+      runtime: "codex",
+      contextItemIds: [
+        "22222222-2222-4222-8222-222222222222",
+      ],
+      outcome: "helpful",
+      confidence: 0.5,
+      idempotencyKey: "mcp-usage-1",
+      reportedAt: new Date("2026-07-27T00:00:00Z"),
+    });
+    expect(firstUsage).toEqual({
+      created: true,
+      affectedCandidates: 1,
+    });
+    expect(
+      await usageStore.recordOutcome(userId, {
+        exposureId: exposure.id,
+        runtime: "codex",
+        contextItemIds: [
+          "22222222-2222-4222-8222-222222222222",
+        ],
+        outcome: "helpful",
+        confidence: 0.5,
+        idempotencyKey: "mcp-usage-1",
+        reportedAt: new Date("2026-07-27T00:00:00Z"),
+      }),
+    ).toEqual({
+      created: false,
+      affectedCandidates: 0,
+    });
+    const lifecycleAfterUsage = await database.query<{
+      lifecycle_score: string | number;
+      supportive_signal_count: number;
+      status: string;
+    }>(
+      `
+        SELECT lifecycle_score, supportive_signal_count, status
+        FROM context_candidates
+        WHERE user_id = $1 AND id = $2
+      `,
+      [userId, candidateId],
+    );
+    expect(
+      Number(lifecycleAfterUsage.rows[0]?.lifecycle_score),
+    ).toBe(-0.02);
+    expect(
+      lifecycleAfterUsage.rows[0]?.supportive_signal_count,
+    ).toBe(1);
+    expect(lifecycleAfterUsage.rows[0]?.status).toBe("active");
 
     await database.query(
       `

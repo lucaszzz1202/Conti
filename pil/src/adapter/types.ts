@@ -2,8 +2,12 @@ import type {
   ActivityObservationInput,
   AgentHookEventInput,
   ContextCandidateDirectiveInput,
+  ContextUsageOutcome,
+  ContextUsageOutcomeResult,
   ExplicitFeedbackSignal,
   ResolvedAgentContextItem,
+  TaskContextCard,
+  TaskContextSearchResult,
 } from "../domain/types.js";
 
 export type SupportedRuntime = "claude-code" | "codex";
@@ -71,6 +75,31 @@ export interface ResolveResponse {
     expiresAt: string;
     items: ResolvedAgentContextItem[];
   };
+}
+
+export interface TaskContextSearchResponse {
+  data: Omit<TaskContextSearchResult, "generatedAt" | "contexts"> & {
+    generatedAt: string;
+    contexts: Array<
+      Omit<TaskContextCard, "effectiveTo"> & {
+        effectiveTo: string | null;
+      }
+    >;
+  };
+}
+
+export interface ContextUsageOutcomeResponse {
+  data: ContextUsageOutcomeResult;
+}
+
+export interface ReportContextUsageInput {
+  runtime: SupportedRuntime;
+  usageTraceId: string;
+  contextItemIds: string[];
+  outcome: ContextUsageOutcome;
+  confidence: number;
+  idempotencyKey: string;
+  reportedAt: string;
 }
 
 export interface ExplicitFeedback {

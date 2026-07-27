@@ -22,6 +22,7 @@ Personal Intelligence Layer 的可运行后端，当前实现 User Context 与 R
 - 原始事件、派生反馈信号和排序影响分层存储
 - 仅由显式反馈或成功行动产生的有界、可过期排序调整
 - Claude Code 与 Codex 的项目级 Runtime Hook Adapter
+- Claude Code 与 Codex 的按需 MCP Context 检索、Exposure 记录与弱使用归因
 - 默认关闭的 Agent 自动注入、显式拉取、磁盘事件队列与 fail-open
 - PostgreSQL 数据约束与迁移校验
 
@@ -87,6 +88,8 @@ curl http://127.0.0.1:3000/health
 | `GET` | `/v1/users/:userId/brief-deliveries` | 查询 Brief 投递记录 |
 | `POST` | `/v1/users/:userId/briefs/:briefDate/deliver` | 投递到当前到期渠道 |
 | `POST` | `/v1/users/:userId/agent-context/resolve` | 为当前 Agent 任务解析相关 Context |
+| `POST` | `/v1/users/:userId/context-exposures/search` | 按需检索安全 Context 卡片并记录 Exposure |
+| `POST` | `/v1/users/:userId/context-usage-outcomes` | 记录低置信 Agent 使用归因 |
 | `POST` | `/v1/users/:userId/agent-events` | 批量记录 Agent Hook 事件并派生可信反馈 |
 | `GET` | `/v1/users/:userId/audit-events` | 查询审计记录 |
 
@@ -98,6 +101,20 @@ Authorization: Bearer <token>
 
 健康检查和其他业务 API 不受该 Token 影响。生产或共享机器必须配置 Token；本地一次性
 开发若未配置，则保持兼容模式。
+
+## Claude Code / Codex MCP
+
+仓库根目录的 `.mcp.json` 与 `.codex/config.toml` 分别注册 Claude Code 和
+Codex 的本地 stdio MCP Server。构建后，Agent 可在任务确实需要个人背景时调用：
+
+- `pil_context_search`：返回最多 5 条安全 Context 卡片，不返回原始 `value` 或
+  `sourceRef`，也不持久化原始查询，只记录 SHA-256、命中 Context ID 与运行时。
+- `pil_context_outcome`：仅在 Context 实际影响任务时记录 `used / helpful /
+  not_used / incorrect`。置信度硬上限为 `0.7`，信号来源固定为
+  `agent_reported`，不能单独批准、拒绝或删除 Candidate。
+
+`provisional` Context 在检索时继续按 35% 降权；`not_used` 是中性信号，不会因为
+某次任务未采用而削弱 Context。MCP 不替代显式“记住/忘掉”指令。
 
 写请求可以通过请求头标记操作者：
 

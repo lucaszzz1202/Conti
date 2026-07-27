@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "pil": {
+      "type": "stdio",
+      "command": "/usr/bin/env",
+      "args": [
+        "node",
+        "${CLAUDE_PROJECT_DIR:-.}/pil/dist/mcp/cli.js",
+        "claude-code"
+      ],
+      "env": {}
+    }
+  }
+}

@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Personal Intelligence Layer backend",
   "bin": {
-    "pil-agent-hook": "./dist/adapter/cli.js"
+    "pil-agent-hook": "./dist/adapter/cli.js",
+    "pil-mcp": "./dist/mcp/cli.js"
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
@@ -13,6 +14,7 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
     "adapter:hook": "node dist/adapter/cli.js",
+    "mcp:start": "node dist/mcp/cli.js",
     "pipeline:run": "node dist/pipeline/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
@@ -22,6 +24,7 @@
     "db:seed": "tsx src/db/seed.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "dotenv": "^17.2.3",
     "fast-xml-parser": "^5.10.1",
     "fastify": "^5.6.2",

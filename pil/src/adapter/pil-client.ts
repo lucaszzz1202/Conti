@@ -3,8 +3,11 @@ import type {
   QueuedAgentEvent,
   QueuedActivityObservation,
   QueuedContextCandidateDirective,
+  ContextUsageOutcomeResponse,
+  ReportContextUsageInput,
   ResolveResponse,
   SupportedRuntime,
+  TaskContextSearchResponse,
 } from "./types.js";
 
 async function fetchWithTimeout(
@@ -59,6 +62,53 @@ export class PilAdapterClient {
       );
       if (!response.ok) return null;
       return (await response.json() as ResolveResponse).data;
+    } catch {
+      return null;
+    }
+  }
+
+  async searchTaskContext(input: {
+    runtime: SupportedRuntime;
+    query: string;
+    projectRef: string | null;
+    maxItems: number;
+  }): Promise<TaskContextSearchResponse["data"] | null> {
+    try {
+      const response = await fetchWithTimeout(
+        `${this.config.baseUrl}/v1/users/${encodeURIComponent(
+          this.config.userId,
+        )}/context-exposures/search`,
+        {
+          method: "POST",
+          headers: this.headers(`pil-${input.runtime}-mcp`),
+          body: JSON.stringify(input),
+        },
+        Math.max(this.config.resolveTimeoutMs, 3_000),
+      );
+      if (!response.ok) return null;
+      return (await response.json() as TaskContextSearchResponse).data;
+    } catch {
+      return null;
+    }
+  }
+
+  async reportContextUsage(
+    input: ReportContextUsageInput,
+  ): Promise<ContextUsageOutcomeResponse["data"] | null> {
+    try {
+      const response = await fetchWithTimeout(
+        `${this.config.baseUrl}/v1/users/${encodeURIComponent(
+          this.config.userId,
+        )}/context-usage-outcomes`,
+        {
+          method: "POST",
+          headers: this.headers(`pil-${input.runtime}-mcp`),
+          body: JSON.stringify(input),
+        },
+        Math.max(this.config.eventTimeoutMs, 1_000),
+      );
+      if (!response.ok) return null;
+      return (await response.json() as ContextUsageOutcomeResponse).data;
     } catch {
       return null;
     }

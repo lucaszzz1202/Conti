@@ -117,6 +117,61 @@ export interface Actor {
 export const activityRuntimes = ["claude-code", "codex"] as const;
 export type ActivityRuntime = (typeof activityRuntimes)[number];
 
+export const contextUsageOutcomes = [
+  "used",
+  "helpful",
+  "not_used",
+  "incorrect",
+] as const;
+export type ContextUsageOutcome = (typeof contextUsageOutcomes)[number];
+
+export interface ContextExposure {
+  id: string;
+  userId: string;
+  runtime: ActivityRuntime;
+  queryHash: string;
+  projectRef: string | null;
+  contextItemIds: string[];
+  resultCount: number;
+  exposureVersion: string;
+  createdAt: Date;
+}
+
+export interface ContextUsageOutcomeRecord {
+  id: string;
+  userId: string;
+  exposureId: string;
+  runtime: ActivityRuntime;
+  contextItemIds: string[];
+  outcome: ContextUsageOutcome;
+  confidence: number;
+  idempotencyKey: string;
+  reportedAt: Date;
+  createdAt: Date;
+}
+
+export interface TaskContextCard {
+  contextItemId: string;
+  contextType: ContextType;
+  summary: string;
+  approvalStatus: Extract<ApprovalStatus, "provisional" | "approved">;
+  confidence: number;
+  relevance: number;
+  effectiveTo: Date | null;
+}
+
+export interface TaskContextSearchResult {
+  usageTraceId: string;
+  generatedAt: Date;
+  contexts: TaskContextCard[];
+}
+
+export interface ContextUsageOutcomeResult {
+  usageTraceId: string;
+  created: boolean;
+  affectedCandidates: number;
+}
+
 export interface ActivityObservationInput {
   runtime: ActivityRuntime;
   sessionId: string;

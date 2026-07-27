@@ -240,7 +240,7 @@ interface BriefCandidateRow extends RelevanceEvaluationRow {
   source_author: string | null;
   source_published_at: Date | null;
   source_fetched_at: Date;
-  source_content_hash: string;
+  source_item_content_hash: string;
   source_metadata_json: Record<string, unknown>;
   source_created_at: Date;
   source_updated_at: Date;
@@ -1358,7 +1358,7 @@ export class PostgresPilRepository implements PilRepository {
             s.author AS source_author,
             s.published_at AS source_published_at,
             s.fetched_at AS source_fetched_at,
-            s.content_hash AS source_content_hash,
+            s.content_hash AS source_item_content_hash,
             s.metadata_json AS source_metadata_json,
             s.created_at AS source_created_at,
             s.updated_at AS source_updated_at,
@@ -1406,7 +1406,7 @@ export class PostgresPilRepository implements PilRepository {
           SELECT
             scored_rows.*,
             ROW_NUMBER() OVER (
-              PARTITION BY source_content_hash
+              PARTITION BY source_item_content_hash
               ORDER BY effective_score DESC, updated_at DESC
             ) AS duplicate_rank
           FROM scored_rows
@@ -1447,7 +1447,7 @@ export class PostgresPilRepository implements PilRepository {
           author: row.source_author,
           published_at: row.source_published_at,
           fetched_at: row.source_fetched_at,
-          content_hash: row.source_content_hash,
+          content_hash: row.source_item_content_hash,
           metadata_json: row.source_metadata_json,
           created_at: row.source_created_at,
           updated_at: row.source_updated_at,

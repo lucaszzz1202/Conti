@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { vector } from "@electric-sql/pglite/vector";
 import { describe, expect, it } from "vitest";
+import type { Pool } from "pg";
+import { PostgresPilRepository } from "../src/repositories/postgres-pil-repository.js";
 
 const migrationsDirectory = fileURLToPath(
   new URL("../migrations", import.meta.url),
@@ -206,6 +208,24 @@ describe("PostgreSQL migration", () => {
       `,
       [userId],
     );
+
+    const repository = new PostgresPilRepository(
+      database as unknown as Pool,
+    );
+    const briefCandidates = await repository.listBriefCandidates(
+      userId,
+      new Date().toISOString().slice(0, 10),
+      "UTC",
+      168,
+      "hybrid-rrf-judge-v1",
+      0.65,
+      5,
+    );
+    expect(briefCandidates).toHaveLength(1);
+    expect(briefCandidates[0]?.sourceItem.contentHash).toBe(
+      "a".repeat(64),
+    );
+
     await expect(
       database.query(
         `
